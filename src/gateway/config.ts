@@ -83,6 +83,9 @@ export const HEARTBEAT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS) |
 export const QUIET_HOURS_START = Number(process.env.QUIET_HOURS_START ?? 22); // 10 PM
 export const QUIET_HOURS_END = Number(process.env.QUIET_HOURS_END ?? 8); // 8 AM
 export const CRON_EVAL_INTERVAL_MS = Number(process.env.CRON_EVAL_INTERVAL_MS) || 60_000; // 1 min
+export const MEMORY_REFLECTION_HOUR = Number(process.env.MEMORY_REFLECTION_HOUR ?? 9);
+export const MEMORY_REFLECTION_MINUTE = Number(process.env.MEMORY_REFLECTION_MINUTE ?? 0);
+export const MEMORY_REFLECTION_MAX_NOTES = Number(process.env.MEMORY_REFLECTION_MAX_NOTES ?? 10);
 
 /** Stable hash of a JID for filesystem-safe directory names */
 export function jidHash(jid: string): string {

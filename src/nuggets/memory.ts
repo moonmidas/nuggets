@@ -1,28 +1,40 @@
 /**
  * Nugget — a single holographic memory unit.
  *
- * Stores key-value facts as superposed complex-valued vectors and retrieves
- * them via algebraic unbinding. Deterministic rebuild from facts using
- * seeded RNG so vectors are never serialised.
+ * Facts are still stored as key/value entries and recalled through the same
+ * public API, but each fact is now mirrored into a Zettelkasten-style note
+ * graph. The vector memory remains deterministic and seed-based, so the files
+ * stay compact while richer note metadata lives in `graph/graph.json`.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import {
-  type ComplexVector,
-  seedFromName,
-  mulberry32,
-  makeVocabKeys,
-  makeRoleKeys,
-  orthogonalize,
-  stackAndUnitNorm,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
   bind,
-  unbind,
-  sharpen,
   corvacsLite,
+  makeRoleKeys,
+  makeVocabKeys,
+  mulberry32,
+  orthogonalize,
+  seedFromName,
+  sharpen,
   softmaxTemp,
+  stackAndUnitNorm,
+  type ComplexVector,
+  unbind,
 } from "./core.js";
+import {
+  NuggetGraph,
+  type MemoryNote,
+  type SearchNotesResult,
+} from "./graph.js";
 
 export const DEFAULT_SAVE_DIR = join(homedir(), ".nuggets");
 
@@ -66,11 +78,11 @@ export class Nugget {
   readonly D: number;
   readonly banks: number;
   readonly ensembles: number;
+  readonly graph: NuggetGraph;
   autoSave: boolean;
   saveDir: string;
   maxFacts: number;
 
-  // Hyperparameters
   private _sharpenP = 1.0;
   private _corvacsA = 0.0;
   private _tempT = 0.9;
@@ -100,32 +112,32 @@ export class Nugget {
     this.autoSave = opts.autoSave ?? true;
     this.saveDir = opts.saveDir ?? DEFAULT_SAVE_DIR;
     this.maxFacts = opts.maxFacts ?? 0;
+    this.graph = new NuggetGraph(this.saveDir, this.name, this.D);
   }
-
-  // -- public API ----------------------------------------------------------
 
   remember(key: string, value: string): void {
     key = key.trim();
     value = value.trim();
     if (!key || !value) return;
 
-    let found = false;
-    for (const f of this._facts) {
-      if (f.key.toLowerCase() === key.toLowerCase()) {
-        f.value = value;
-        found = true;
-        break;
+    let fact = this._facts.find((entry) => entry.key.toLowerCase() === key.toLowerCase());
+    if (!fact) {
+      fact = { key, value, hits: 0, last_hit_session: "" };
+      this._facts.push(fact);
+    } else {
+      fact.key = key;
+      fact.value = value;
+    }
+
+    if (this.maxFacts > 0 && this._facts.length > this.maxFacts) {
+      const evicted = this._facts.slice(0, this._facts.length - this.maxFacts);
+      this._facts = this._facts.slice(-this.maxFacts);
+      for (const oldFact of evicted) {
+        this.graph.removeFactNote(oldFact.key);
       }
     }
-    if (!found) {
-      this._facts.push({ key, value, hits: 0, last_hit_session: "" });
-    }
 
-    // Evict oldest facts if max_facts exceeded
-    if (this.maxFacts > 0 && this._facts.length > this.maxFacts) {
-      this._facts = this._facts.slice(-this.maxFacts);
-    }
-
+    this._syncFactNote(fact);
     this._dirty = true;
     if (this.autoSave) this.save();
   }
@@ -147,7 +159,6 @@ export class Nugget {
 
     const { word, probs } = this._decode(tag);
 
-    // Top-2 for confidence/margin
     let top1 = -Infinity;
     let top2 = -Infinity;
     for (let i = 0; i < probs.length; i++) {
@@ -161,13 +172,13 @@ export class Nugget {
     const confidence = top1;
     const margin = top2 === -Infinity ? top1 : top1 - top2;
 
-    // Hit tracking (per-session dedup)
     if (sessionId) {
       const pos = this._tagToPos.get(tag)!;
       const fact = this._facts[pos];
       if (fact.last_hit_session !== sessionId) {
-        fact.hits = (fact.hits || 0) + 1;
+        fact.hits += 1;
         fact.last_hit_session = sessionId;
+        this._syncFactNote(fact);
         if (this.autoSave) this.save();
       }
     }
@@ -178,9 +189,10 @@ export class Nugget {
   forget(key: string): boolean {
     const lower = key.toLowerCase().trim();
     const before = this._facts.length;
-    this._facts = this._facts.filter((f) => f.key.toLowerCase() !== lower);
+    this._facts = this._facts.filter((fact) => fact.key.toLowerCase() !== lower);
     const removed = this._facts.length < before;
     if (removed) {
+      this.graph.removeFactNote(key);
       this._dirty = true;
       if (this.autoSave) this.save();
     }
@@ -188,11 +200,118 @@ export class Nugget {
   }
 
   facts(): Array<{ key: string; value: string; hits: number }> {
-    return this._facts.map((f) => ({
-      key: f.key,
-      value: f.value,
-      hits: f.hits || 0,
+    return this._facts.map((fact) => ({
+      key: fact.key,
+      value: fact.value,
+      hits: fact.hits || 0,
     }));
+  }
+
+  listNotes(opts?: { includeHidden?: boolean }): MemoryNote[] {
+    return this.graph.listNotes(opts);
+  }
+
+  getNote(noteId: string): MemoryNote | null {
+    return this.graph.getNote(noteId);
+  }
+
+  createNote(title: string, content: string, tags: string[] = []): MemoryNote {
+    return this.graph.createNote(title, content, tags);
+  }
+
+  editNote(
+    noteId: string,
+    newContent: string,
+    updates?: { tags?: string[]; title?: string; hidden?: boolean; rewrittenAt?: string },
+  ): MemoryNote | null {
+    const previous = this.graph.getNote(noteId);
+    const updated = this.graph.editNote(noteId, newContent, updates);
+    if (!updated) return null;
+
+    if (updated.kind === "fact") {
+      const sourceKey = previous?.sourceKey || updated.sourceKey || updated.title;
+      const fact = this._facts.find((entry) => entry.key.toLowerCase() === sourceKey.toLowerCase());
+      if (fact) {
+        fact.key = updated.title;
+        fact.value = updated.content;
+        this._dirty = true;
+        if (this.autoSave) this.save();
+      }
+    }
+
+    return updated;
+  }
+
+  updateNote(noteId: string, updates: Partial<Omit<MemoryNote, "id" | "nuggetName">>): MemoryNote | null {
+    const previous = this.graph.getNote(noteId);
+    const updated = this.graph.updateNote(noteId, updates);
+    if (!updated) return null;
+    if (updated.kind === "fact") {
+      const sourceKey = previous?.sourceKey || updated.sourceKey || updated.title;
+      const fact = this._facts.find((entry) => entry.key.toLowerCase() === sourceKey.toLowerCase());
+      if (fact) {
+        fact.key = updated.title;
+        fact.value = updated.content;
+        fact.hits = updated.hits;
+        fact.last_hit_session = updated.lastHitSession;
+        this._dirty = true;
+        if (this.autoSave) this.save();
+      }
+    }
+    return updated;
+  }
+
+  deleteNote(noteId: string, hard = false): boolean {
+    const note = this.graph.getNote(noteId);
+    if (!note) return false;
+    const deleted = this.graph.deleteNote(noteId, hard);
+    if (!deleted) return false;
+
+    if (note.kind === "fact" && note.sourceKey) {
+      this._facts = this._facts.filter((fact) => fact.key.toLowerCase() !== note.sourceKey!.toLowerCase());
+      this._dirty = true;
+      if (this.autoSave) this.save();
+    }
+
+    return true;
+  }
+
+  addLink(note1: string, note2: string, reason: string): boolean {
+    const from = this._resolveNoteRef(note1);
+    const to = this._resolveNoteRef(note2);
+    if (!from || !to) return false;
+    return this.graph.addLink(from.id, to.id, reason);
+  }
+
+  mergeNotes(target: string, source: string, reason: string): MemoryNote | null {
+    const targetNote = this._resolveNoteRef(target);
+    const sourceNote = this._resolveNoteRef(source);
+    if (!targetNote || !sourceNote) return null;
+
+    const merged = this.graph.mergeNotes(targetNote.id, sourceNote.id, reason);
+    if (!merged) return null;
+
+    if (sourceNote.kind === "fact" && sourceNote.sourceKey) {
+      this._facts = this._facts.filter((fact) =>
+        fact.key.toLowerCase() !== sourceNote.sourceKey!.toLowerCase()
+      );
+    }
+
+    if (merged.kind === "fact" && merged.sourceKey) {
+      const fact = this._facts.find((entry) => entry.key.toLowerCase() === merged.sourceKey!.toLowerCase());
+      if (fact) {
+        fact.key = merged.title;
+        fact.value = merged.content;
+      }
+    }
+
+    this._dirty = true;
+    if (this.autoSave) this.save();
+    return merged;
+  }
+
+  searchNotes(query: string, limit = 5): SearchNotesResult[] {
+    return this.graph.searchNotes(query, limit);
   }
 
   clear(): void {
@@ -201,6 +320,7 @@ export class Nugget {
     this._vocabWords = [];
     this._tagToPos = new Map();
     this._dirty = false;
+    this.graph.removeAllNotes();
     if (this.autoSave) this.save();
   }
 
@@ -213,6 +333,7 @@ export class Nugget {
     capacity_used_pct: number;
     capacity_warning: string;
     max_facts: number;
+    note_count: number;
   } {
     const capacityEst = this.banks * Math.floor(Math.sqrt(this.D));
     const usedPct = capacityEst > 0 ? (this._facts.length / capacityEst) * 100 : 0;
@@ -229,10 +350,9 @@ export class Nugget {
       capacity_used_pct: Math.round(usedPct * 10) / 10,
       capacity_warning: capacityWarning,
       max_facts: this.maxFacts,
+      note_count: this.graph.listNotes({ includeHidden: true }).length,
     };
   }
-
-  // -- persistence ---------------------------------------------------------
 
   save(path?: string): string {
     if (!path) {
@@ -241,7 +361,7 @@ export class Nugget {
     }
 
     const data: NuggetFile = {
-      version: 3,
+      version: 4,
       name: this.name,
       D: this.D,
       banks: this.banks,
@@ -256,7 +376,7 @@ export class Nugget {
       },
     };
 
-    const tmpPath = path + ".tmp";
+    const tmpPath = `${path}.tmp`;
     writeFileSync(tmpPath, JSON.stringify(data));
     renameSync(tmpPath, path);
     return path;
@@ -266,7 +386,7 @@ export class Nugget {
     const raw = readFileSync(path, "utf-8");
     const data: NuggetFile = JSON.parse(raw);
 
-    const n = new Nugget({
+    const nugget = new Nugget({
       name: data.name,
       D: data.D,
       banks: data.banks,
@@ -277,25 +397,41 @@ export class Nugget {
     });
 
     const cfg = data.config || ({} as Partial<NuggetFile["config"]>);
-    n._sharpenP = cfg.sharpen_p ?? n._sharpenP;
-    n._corvacsA = cfg.corvacs_a ?? n._corvacsA;
-    n._tempT = cfg.temp_T ?? n._tempT;
-    n._orthIters = cfg.orth_iters ?? n._orthIters;
+    nugget._sharpenP = cfg.sharpen_p ?? nugget._sharpenP;
+    nugget._corvacsA = cfg.corvacs_a ?? nugget._corvacsA;
+    nugget._tempT = cfg.temp_T ?? nugget._tempT;
+    nugget._orthIters = cfg.orth_iters ?? nugget._orthIters;
 
-    n._facts = (data.facts || []).map((f) => ({
-      key: f.key,
-      value: f.value,
-      hits: f.hits ?? 0,
-      last_hit_session: f.last_hit_session ?? "",
+    nugget._facts = (data.facts || []).map((fact) => ({
+      key: fact.key,
+      value: fact.value,
+      hits: fact.hits ?? 0,
+      last_hit_session: fact.last_hit_session ?? "",
     }));
 
-    if (n._facts.length > 0) {
-      n._rebuild();
+    nugget._syncGraphFromFacts();
+    if (nugget._facts.length > 0) {
+      nugget._rebuild();
     }
-    return n;
+    return nugget;
   }
 
-  // -- internals -----------------------------------------------------------
+  private _syncFactNote(fact: Fact): void {
+    this.graph.upsertFactNote(fact.key, fact.value, {
+      hits: fact.hits,
+      lastHitSession: fact.last_hit_session,
+    });
+  }
+
+  private _syncGraphFromFacts(): void {
+    for (const fact of this._facts) {
+      this._syncFactNote(fact);
+    }
+  }
+
+  private _resolveNoteRef(ref: string): MemoryNote | null {
+    return this.graph.getNote(ref) || this.graph.findNoteByTitle(ref);
+  }
 
   private _rebuild(): void {
     if (this._facts.length === 0) {
@@ -305,35 +441,30 @@ export class Nugget {
       return;
     }
 
-    // Build vocabulary from unique values
     const seen = new Set<string>();
     const vocab: string[] = [];
-    for (const f of this._facts) {
-      if (!seen.has(f.value)) {
-        vocab.push(f.value);
-        seen.add(f.value);
+    for (const fact of this._facts) {
+      if (!seen.has(fact.value)) {
+        vocab.push(fact.value);
+        seen.add(fact.value);
       }
     }
     this._vocabWords = vocab;
 
-    // Tag → position mapping
     this._tagToPos = new Map();
     for (let i = 0; i < this._facts.length; i++) {
       this._tagToPos.set(this._facts[i].key, i);
     }
-    const L = this._facts.length;
 
-    // Deterministic seed from name
+    const L = this._facts.length;
     const seed = seedFromName(this.name);
     const rng = mulberry32(seed);
-
     const V = vocab.length;
-    const idxW = new Map<string, number>();
-    for (let i = 0; i < V; i++) idxW.set(vocab[i], i);
+    const idxByWord = new Map<string, number>();
+    for (let i = 0; i < V; i++) idxByWord.set(vocab[i], i);
 
-    // Round-robin bank assignment
     const itemsByBank: Array<Array<{ sid: number; pos: number; word: string }>> = [];
-    for (let b = 0; b < this.banks; b++) itemsByBank.push([]);
+    for (let bank = 0; bank < this.banks; bank++) itemsByBank.push([]);
     for (let i = 0; i < this._facts.length; i++) {
       itemsByBank[i % this.banks].push({
         sid: 0,
@@ -342,42 +473,37 @@ export class Nugget {
       });
     }
 
-    const E: EnsembleData[] = [];
+    const ensembles: EnsembleData[] = [];
     for (let e = 0; e < this.ensembles; e++) {
       let vocabKeys = makeVocabKeys(V, this.D, rng);
       if (this._orthIters > 0) {
         vocabKeys = orthogonalize(vocabKeys, this._orthIters, this._orthStep);
       }
       const vocabNorm = stackAndUnitNorm(vocabKeys);
-
-      const sentKeys = makeVocabKeys(1, this.D, rng); // single sentence
+      const sentKeys = makeVocabKeys(1, this.D, rng);
       const roleKeys = makeRoleKeys(this.D, L);
 
       const banks: BankData[] = [];
       for (let b = 0; b < this.banks; b++) {
-        const items = itemsByBank[b];
         const bindings: ComplexVector[] = [];
-
-        for (const { sid, pos, word } of items) {
-          const sKey = sentKeys[sid];
-          const rKey = roleKeys[pos];
-          const wKey = vocabKeys[idxW.get(word)!];
+        for (const item of itemsByBank[b]) {
+          const sKey = sentKeys[item.sid];
+          const rKey = roleKeys[item.pos];
+          const wKey = vocabKeys[idxByWord.get(item.word)!];
           bindings.push(bind(bind(sKey, rKey), wKey));
         }
 
         let memory: ComplexVector;
         if (bindings.length > 0) {
-          // Sum bindings
           const re = new Float64Array(this.D);
           const im = new Float64Array(this.D);
-          for (const b of bindings) {
+          for (const binding of bindings) {
             for (let d = 0; d < this.D; d++) {
-              re[d] += b.re[d];
-              im[d] += b.im[d];
+              re[d] += binding.re[d];
+              im[d] += binding.im[d];
             }
           }
-          // Scale by 1/sqrt(n)
-          const scale = 1.0 / Math.sqrt(bindings.length);
+          const scale = 1 / Math.sqrt(bindings.length);
           for (let d = 0; d < this.D; d++) {
             re[d] *= scale;
             im[d] *= scale;
@@ -392,38 +518,36 @@ export class Nugget {
 
         banks.push({ memory, vocabKeys, vocabNorm, sentKeys, roleKeys });
       }
-      E.push({ banks });
+
+      ensembles.push({ banks });
     }
-    this._E = E;
+
+    this._E = ensembles;
   }
 
   private _decode(tag: string): { word: string; sims: Float64Array; probs: Float64Array } {
     const pos = this._tagToPos.get(tag)!;
     const sid = 0;
-    const V = this._vocabWords.length;
-    const simsSum = new Float64Array(V);
+    const vocabSize = this._vocabWords.length;
+    const simsSum = new Float64Array(vocabSize);
 
-    for (const ens of this._E!) {
-      for (const bank of ens.banks) {
-        // Unbind sentence, then role
-        let rec = unbind(unbind(bank.memory, bank.sentKeys[sid]), bank.roleKeys[pos]);
-        rec = corvacsLite(sharpen(rec, this._sharpenP), this._corvacsA);
+    for (const ensemble of this._E!) {
+      for (const bank of ensemble.banks) {
+        let recovered = unbind(unbind(bank.memory, bank.sentKeys[sid]), bank.roleKeys[pos]);
+        recovered = corvacsLite(sharpen(recovered, this._sharpenP), this._corvacsA);
 
-        // Convert to 2D real + unit norm
-        const D = this.D;
-        const rec2 = new Float64Array(D * 2);
-        rec2.set(rec.re, 0);
-        rec2.set(rec.im, D);
+        const rec2 = new Float64Array(this.D * 2);
+        rec2.set(recovered.re, 0);
+        rec2.set(recovered.im, this.D);
         let norm = 0;
-        for (let d = 0; d < D * 2; d++) norm += rec2[d] * rec2[d];
+        for (let d = 0; d < this.D * 2; d++) norm += rec2[d] * rec2[d];
         norm = 1 / (Math.sqrt(norm) + 1e-12);
-        for (let d = 0; d < D * 2; d++) rec2[d] *= norm;
+        for (let d = 0; d < this.D * 2; d++) rec2[d] *= norm;
 
-        // Cosine sim: vocab_norm @ rec2
-        for (let v = 0; v < V; v++) {
+        for (let v = 0; v < vocabSize; v++) {
           const row = bank.vocabNorm[v];
           let dot = 0;
-          for (let d = 0; d < D * 2; d++) dot += row[d] * rec2[d];
+          for (let d = 0; d < this.D * 2; d++) dot += row[d] * rec2[d];
           simsSum[v] += dot;
         }
       }
@@ -431,67 +555,58 @@ export class Nugget {
 
     const probs = softmaxTemp(simsSum, this._tempT);
     let bestIdx = 0;
-    for (let i = 1; i < V; i++) {
+    for (let i = 1; i < vocabSize; i++) {
       if (probs[i] > probs[bestIdx]) bestIdx = i;
     }
 
-    return { word: this._vocabWords[bestIdx], sims: simsSum, probs };
+    return {
+      word: this._vocabWords[bestIdx],
+      sims: simsSum,
+      probs,
+    };
   }
 
-  /** Fuzzy-match query to stored keys (threshold >= 0.55). */
   private _resolveTag(query: string): string {
     if (this._tagToPos.size === 0) return "";
     const text = query.toLowerCase().trim();
     const tags = [...this._tagToPos.keys()];
 
-    // Exact match
-    for (const t of tags) {
-      if (t.toLowerCase() === text) return t;
+    for (const tag of tags) {
+      if (tag.toLowerCase() === text) return tag;
     }
 
-    // Substring match
-    for (const t of tags) {
-      if (t.toLowerCase().includes(text) || text.includes(t.toLowerCase())) return t;
+    for (const tag of tags) {
+      if (tag.toLowerCase().includes(text) || text.includes(tag.toLowerCase())) return tag;
     }
 
-    // Fuzzy match (SequenceMatcher equivalent)
     let best = "";
     let bestScore = 0;
-    for (const t of tags) {
-      const s = sequenceMatchRatio(text, t.toLowerCase());
-      if (s > bestScore) {
-        best = t;
-        bestScore = s;
+    for (const tag of tags) {
+      const score = sequenceMatchRatio(text, tag.toLowerCase());
+      if (score > bestScore) {
+        best = tag;
+        bestScore = score;
       }
     }
+
     return bestScore >= this._fuzzyThreshold ? best : "";
   }
 }
 
-// ---------------------------------------------------------------------------
-// Fuzzy matching — port of Python's SequenceMatcher.ratio()
-// ---------------------------------------------------------------------------
-
 function sequenceMatchRatio(a: string, b: string): number {
   if (a.length === 0 && b.length === 0) return 1;
   if (a.length === 0 || b.length === 0) return 0;
-
   const matches = countMatches(a, b);
   return (2 * matches) / (a.length + b.length);
 }
 
-/** Count matching characters using longest common subsequence blocks. */
 function countMatches(a: string, b: string): number {
-  // Simple LCS-based matching (approximates SequenceMatcher)
   const m = a.length;
   const n = b.length;
-
-  // Find all matching blocks
   let total = 0;
   const usedA = new Set<number>();
   const usedB = new Set<number>();
 
-  // Greedy longest common substring, iteratively
   while (true) {
     let bestLen = 0;
     let bestI = 0;
@@ -520,12 +635,11 @@ function countMatches(a: string, b: string): number {
     }
 
     if (bestLen === 0) break;
-
+    total += bestLen;
     for (let k = 0; k < bestLen; k++) {
       usedA.add(bestI + k);
       usedB.add(bestJ + k);
     }
-    total += bestLen;
   }
 
   return total;

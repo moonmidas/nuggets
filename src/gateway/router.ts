@@ -116,10 +116,10 @@ async function handleProactiveEvent(
     const result = await rpc.promptAndWait(event.prompt);
     let response = result.text.trim();
 
-    // Heartbeats should return "NOTHING" when there is nothing useful to say
-    if (event.type === "heartbeat") {
+    // Heartbeats and maintenance runs are silent unless they have something real to surface.
+    if (event.type === "heartbeat" || event.type === "maintenance") {
       if (!response || response.toUpperCase().includes("NOTHING")) {
-        log.info({ jid: event.jid }, "Heartbeat — nothing to say");
+        log.info({ jid: event.jid, type: event.type }, "Proactive event — nothing to say");
         return;
       }
     }

@@ -1,78 +1,60 @@
-# Nuggets — Holographic Memory for LLM Agents
+# Nuggets — FHRR Memory for LLM Agents
 
-## What is Nuggets?
+## What Nuggets is now
 
-Nuggets is a **fast key-value memory** backed by Holographic Reduced Representations (HRR). It stores facts as superposed complex-valued tensors and retrieves them algebraically in microseconds. It is NOT a database, vector store, or RAG system — it is a fixed-capacity associative cache.
+Nuggets is a local memory stack with three cooperating parts:
+- **FHRR fact memory** for fast algebraic recall of short key-value facts
+- **A note graph** for richer Zettelkasten-style memory with tags and links
+- **Autonomous rewriting** so old notes get cleaned up every day
 
-Think of it as **L1 cache for your agent**: tiny, fast, lossy, and associative.
+Think of it as an L1 cache plus a living notebook.
 
-## CLI (primary interface)
-
-After `pip install nuggets`, these commands are available immediately:
+## Fact CLI
 
 ```bash
-nuggets remember <nugget> <key> <value>    # Store a fact (auto-creates nugget)
-nuggets recall <query> [--nugget <name>]   # Query memory (searches all nuggets by default)
+nuggets remember <nugget> <key> <value>    # Store a fact
+nuggets recall <query> [--nugget <name>]   # Query memory
 nuggets forget <nugget> <key>              # Remove a fact
 nuggets list                               # List all nuggets
-nuggets status                             # Overall status
 nuggets facts <nugget>                     # List facts in a nugget
-nuggets clear <nugget>                     # Clear all facts from a nugget
 ```
 
-Add `--json` to `recall`, `list`, `status`, or `facts` for machine-readable output.
+## Recall-first pattern
 
-## The recall-first pattern
+1. Ask memory first with `nuggets recall "..."`.
+2. If recall is good enough, use it.
+3. If not, do the expensive search.
+4. Save the result with `nuggets remember`.
+5. If the information is richer than a one-line fact, also add or edit a note in the graph layer.
 
-**Always try `nuggets recall` before expensive operations.** This is the core usage pattern:
+## When to use the graph layer
 
-1. Agent gets a question or needs to find something
-2. `nuggets recall "the question"` — check memory first (free, instant)
-3. If found → use the answer
-4. If not found → do the expensive search/API call/file read
-5. `nuggets remember <topic> "key" "answer"` — cache for next time
+Use notes instead of plain facts when you need:
+- Title + content instead of just key + value
+- Tags
+- Links to related notes
+- Something that can be rewritten or merged later
 
-## When to use it
+In Pi-backed flows, the agent gets graph tools directly:
+- `createNote(title, content)`
+- `addLink(note1, note2, reason)`
+- `editNote(noteId, newContent)`
+- `searchNotes(query)`
 
-- **Before file searches**: Check if you already know where something is
-- **Caching learned facts**: Project patterns, user preferences, code locations
-- **Remembering past fixes**: Store diagnosis + fix for recurring bugs
-- **Cross-session memory**: Facts persist to `~/.nuggets/` and survive restarts
+## Daily maintenance
 
-## When NOT to use it
+The gateway now triggers a quiet daily reflection pass around 9:00 AM, with a heartbeat fallback during waking hours.
 
-- Large documents or code blocks (values should be short strings)
-- More than ~250 facts per nugget (create multiple nuggets instead)
-- Anything requiring exact text retrieval (HRR is approximate)
-- Structured queries, joins, or filtering (use a real database)
+That pass:
+- rewrites stale notes
+- merges near-duplicates
+- improves tags and links
+- archives low-value notes
+- keeps `MEMORY.md` promotion flowing from the graph
 
-## Suggested nugget organization
+## Limits
 
-| Nugget name | What to store | Examples |
-|---|---|---|
-| `project` | Build commands, tech stack, deploy process | "test command" → "pytest src/ -v" |
-| `prefs` | User preferences and conventions | "indent style" → "2 spaces" |
-| `locations` | Where things are defined | "auth handler" → "src/auth/middleware.ts:47" |
-| `debug` | Past bug diagnoses | "CORS error" → "add origin to allowlist in config.ts" |
-
-## Optional: Python API
-
-```python
-from nuggets import Nugget
-
-n = Nugget("my_memory")
-n.remember("wifi_password", "test123")
-result = n.recall("what is the wifi password")
-print(result)  # {answer: "test123", confidence: 0.85, ...}
-```
-
-## Capacity guidelines
-
-| Dimension (D) | Facts per nugget | Memory |
-|---|---|---|
-| 1024 | ~128 | ~16 KB |
-| 2048 (default) | ~180 | ~32 KB |
-| 4096 | ~256 | ~64 KB |
-| 8192 | ~360 | ~128 KB |
-
-When a nugget gets full, create a new one with a different topic. Broadcast recall searches across all of them automatically.
+- Facts should stay short
+- Notes should stay compact and specific
+- FHRR recall is approximate, not exact-text retrieval
+- The graph is local JSON storage, not a database

@@ -1,25 +1,87 @@
 /**
- * HRR (Holographic Reduced Representation) math primitives.
+ * FHRR (Fourier Holographic Reduced Representation) math primitives.
  *
- * All functions operate on complex-valued vectors with unit magnitude.
- * Binding is element-wise complex multiplication; unbinding uses conjugate.
- * Zero external dependencies — pure Float64Array math.
+ * The API stays compatible with the previous HRR layer, but the implementation
+ * is explicitly phase-based: vectors are represented as unit-magnitude complex
+ * numbers where binding is phase addition and unbinding is phase subtraction.
+ *
+ * We keep the vectors in split complex form (`re`/`im`) so the rest of the
+ * codebase can continue to use fast typed-array math with zero dependencies.
  */
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
 
 export interface ComplexVector {
   re: Float64Array;
   im: Float64Array;
 }
 
+const TWO_PI = 2 * Math.PI;
+
+function wrapPhase(phase: number): number {
+  if (phase > Math.PI || phase <= -Math.PI) {
+    phase = ((phase + Math.PI) % TWO_PI + TWO_PI) % TWO_PI - Math.PI;
+  }
+  return phase;
+}
+
+function phaseOf(re: number, im: number): number {
+  return Math.atan2(im, re);
+}
+
+export function normalisePhaseVector(v: ComplexVector): ComplexVector {
+  const D = v.re.length;
+  const re = new Float64Array(D);
+  const im = new Float64Array(D);
+  for (let d = 0; d < D; d++) {
+    const phase = phaseOf(v.re[d], v.im[d]);
+    re[d] = Math.cos(phase);
+    im[d] = Math.sin(phase);
+  }
+  return { re, im };
+}
+
+export function cloneVector(v: ComplexVector): ComplexVector {
+  return {
+    re: new Float64Array(v.re),
+    im: new Float64Array(v.im),
+  };
+}
+
+function makePhaseVector(D: number, rng: () => number): ComplexVector {
+  const re = new Float64Array(D);
+  const im = new Float64Array(D);
+  for (let d = 0; d < D; d++) {
+    const phase = TWO_PI * rng();
+    re[d] = Math.cos(phase);
+    im[d] = Math.sin(phase);
+  }
+  return { re, im };
+}
+
+export function makeKeyFromText(text: string, D: number): ComplexVector {
+  return makePhaseVector(D, mulberry32(seedFromName(text)));
+}
+
+function cosineSimilarity(a: ComplexVector, b: ComplexVector): number {
+  let dot = 0;
+  let aNorm = 0;
+  let bNorm = 0;
+  for (let d = 0; d < a.re.length; d++) {
+    const ar = a.re[d];
+    const ai = a.im[d];
+    const br = b.re[d];
+    const bi = b.im[d];
+    dot += ar * br + ai * bi;
+    aNorm += ar * ar + ai * ai;
+    bNorm += br * br + bi * bi;
+  }
+  return dot / (Math.sqrt(aNorm * bNorm) + 1e-12);
+}
+
 // ---------------------------------------------------------------------------
 // Seeded PRNG — Mulberry32
 // ---------------------------------------------------------------------------
 
-function mulberry32(seed: number): () => number {
+export function mulberry32(seed: number): () => number {
   let s = seed | 0;
   return () => {
     s = (s + 0x6d2b79f5) | 0;
@@ -29,12 +91,11 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** Derive a u32 seed from a string (same as Python version). */
+/** Derive a stable u32 seed from a string. */
 export function seedFromName(name: string): number {
   const bytes = new TextEncoder().encode(name);
   const padded = new Uint8Array(8);
   padded.set(bytes.subarray(0, 8));
-  // Little-endian u32 from first 4 bytes
   return (
     (padded[0] | (padded[1] << 8) | (padded[2] << 16) | (padded[3] << 24)) >>>
     0
@@ -45,55 +106,31 @@ export function seedFromName(name: string): number {
 // Key generation
 // ---------------------------------------------------------------------------
 
-/**
- * Create V unit-magnitude complex key vectors of dimension D.
- * Each entry has magnitude 1 (phase-only): key = exp(i * phi)
- * where phi ~ Uniform(0, 2*pi).
- */
 export function makeVocabKeys(
   V: number,
   D: number,
   rng: () => number,
 ): ComplexVector[] {
-  const TWO_PI = 2 * Math.PI;
   const keys: ComplexVector[] = [];
   for (let v = 0; v < V; v++) {
-    const re = new Float64Array(D);
-    const im = new Float64Array(D);
-    for (let d = 0; d < D; d++) {
-      const phi = TWO_PI * rng();
-      re[d] = Math.cos(phi);
-      im[d] = Math.sin(phi);
-    }
-    keys.push({ re, im });
+    keys.push(makePhaseVector(D, rng));
   }
   return keys;
 }
 
 /**
- * Create L role/position keys via successive powers of a base root.
- * role[k] = base^k where base = exp(2*pi*i * arange(D) / D).
+ * Create deterministic role keys via evenly spaced phase ramps.
+ * role[k][d] = exp(i * k * 2πd / D)
  */
 export function makeRoleKeys(D: number, L: number): ComplexVector[] {
-  const TWO_PI = 2 * Math.PI;
-  // base[d] = exp(2*pi*i * d / D)
-  const baseRe = new Float64Array(D);
-  const baseIm = new Float64Array(D);
-  for (let d = 0; d < D; d++) {
-    const angle = (TWO_PI * d) / D;
-    baseRe[d] = Math.cos(angle);
-    baseIm[d] = Math.sin(angle);
-  }
-
   const keys: ComplexVector[] = [];
   for (let k = 0; k < L; k++) {
     const re = new Float64Array(D);
     const im = new Float64Array(D);
     for (let d = 0; d < D; d++) {
-      // base^k: angle = k * (2*pi*d/D)
-      const angle = (k * TWO_PI * d) / D;
-      re[d] = Math.cos(angle);
-      im[d] = Math.sin(angle);
+      const phase = (k * TWO_PI * d) / D;
+      re[d] = Math.cos(phase);
+      im[d] = Math.sin(phase);
     }
     keys.push({ re, im });
   }
@@ -105,96 +142,44 @@ export function makeRoleKeys(D: number, L: number): ComplexVector[] {
 // ---------------------------------------------------------------------------
 
 /**
- * Gram-Schmidt-like decorrelation in R^{2D}, projected back to unit phase.
- * 1. Stack real/imag → R^{2D}
- * 2. Iteratively subtract correlated components
- * 3. Re-normalise and convert back to unit-magnitude complex
+ * Lightweight FHRR decorrelation.
+ *
+ * We nudge each key away from the others in complex space, then project the
+ * result back onto the unit circle so every element remains phase-only.
  */
 export function orthogonalize(
   keys: ComplexVector[],
   iters = 1,
   step = 0.4,
 ): ComplexVector[] {
-  if (iters <= 0) return keys;
-  const V = keys.length;
-  if (V === 0) return keys;
-  const D = keys[0].re.length;
-  const D2 = D * 2;
+  if (iters <= 0 || keys.length === 0) return keys;
 
-  // Stack to [V, 2D] real matrix
-  const K = new Float64Array(V * D2);
-  for (let v = 0; v < V; v++) {
-    const off = v * D2;
-    K.set(keys[v].re, off);
-    K.set(keys[v].im, off + D);
-  }
+  let work = keys.map((key) => normalisePhaseVector(key));
 
   for (let iter = 0; iter < iters; iter++) {
-    // G = K @ K^T — [V, V] Gram matrix
-    const G = new Float64Array(V * V);
-    for (let i = 0; i < V; i++) {
-      for (let j = i; j < V; j++) {
-        let dot = 0;
-        const offI = i * D2;
-        const offJ = j * D2;
-        for (let d = 0; d < D2; d++) {
-          dot += K[offI + d] * K[offJ + d];
-        }
-        G[i * V + j] = dot;
-        G[j * V + i] = dot;
-      }
-      // Zero diagonal
-      G[i * V + i] = 0;
-    }
+    const next: ComplexVector[] = [];
 
-    // K = K - step * (G @ K) / D2
-    const correction = new Float64Array(V * D2);
-    for (let i = 0; i < V; i++) {
-      for (let j = 0; j < V; j++) {
-        const g = G[i * V + j];
-        if (g === 0) continue;
-        const offI = i * D2;
-        const offJ = j * D2;
-        for (let d = 0; d < D2; d++) {
-          correction[offI + d] += g * K[offJ + d];
+    for (let i = 0; i < work.length; i++) {
+      const re = new Float64Array(work[i].re);
+      const im = new Float64Array(work[i].im);
+
+      for (let j = 0; j < work.length; j++) {
+        if (i === j) continue;
+        const corr = cosineSimilarity(work[i], work[j]);
+        if (Math.abs(corr) < 1e-9) continue;
+        for (let d = 0; d < re.length; d++) {
+          re[d] -= step * corr * work[j].re[d];
+          im[d] -= step * corr * work[j].im[d];
         }
       }
-    }
-    const scale = step / D2;
-    for (let i = 0; i < V * D2; i++) {
-      K[i] -= scale * correction[i];
+
+      next.push(normalisePhaseVector({ re, im }));
     }
 
-    // Row-normalise
-    for (let v = 0; v < V; v++) {
-      const off = v * D2;
-      let norm = 0;
-      for (let d = 0; d < D2; d++) {
-        norm += K[off + d] * K[off + d];
-      }
-      norm = 1 / (Math.sqrt(norm) + 1e-9);
-      for (let d = 0; d < D2; d++) {
-        K[off + d] *= norm;
-      }
-    }
+    work = next;
   }
 
-  // Convert back to unit-phase complex
-  const result: ComplexVector[] = [];
-  for (let v = 0; v < V; v++) {
-    const off = v * D2;
-    const re = new Float64Array(D);
-    const im = new Float64Array(D);
-    for (let d = 0; d < D; d++) {
-      const r = K[off + d];
-      const i = K[off + D + d];
-      const phase = Math.atan2(i, r);
-      re[d] = Math.cos(phase);
-      im[d] = Math.sin(phase);
-    }
-    result.push({ re, im });
-  }
-  return result;
+  return work;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,21 +187,18 @@ export function orthogonalize(
 // ---------------------------------------------------------------------------
 
 /**
- * Magnitude-sharpening nonlinearity.
- * z_out = z * (|z| + eps)^(p - 1)
- * p > 1  → contrast-increasing
- * p < 1  → softening
- * p == 1 → identity
+ * Contrast increase for noisy superpositions while preserving phase.
+ * For unit-magnitude FHRR keys this is effectively a no-op, but recovered
+ * memories carry magnitudes that encode evidence strength.
  */
 export function sharpen(z: ComplexVector, p = 1.0, eps = 1e-12): ComplexVector {
   if (p === 1.0) return z;
   const D = z.re.length;
   const re = new Float64Array(D);
   const im = new Float64Array(D);
-  const exp = p - 1.0;
   for (let d = 0; d < D; d++) {
     const mag = Math.sqrt(z.re[d] * z.re[d] + z.im[d] * z.im[d]);
-    const scale = (mag + eps) ** exp;
+    const scale = (mag + eps) ** (p - 1.0);
     re[d] = z.re[d] * scale;
     im[d] = z.im[d] * scale;
   }
@@ -224,10 +206,8 @@ export function sharpen(z: ComplexVector, p = 1.0, eps = 1e-12): ComplexVector {
 }
 
 /**
- * Gentle magnitude limiter (CORVACS-lite).
- * z_out = z * tanh(a * |z|) / |z|
- * a == 0 → identity
- * a > 0  → soft saturation
+ * Gentle magnitude limiter that keeps large recovered amplitudes from
+ * dominating similarity scoring.
  */
 export function corvacsLite(z: ComplexVector, a = 0.0): ComplexVector {
   if (a <= 0) return z;
@@ -243,7 +223,6 @@ export function corvacsLite(z: ComplexVector, a = 0.0): ComplexVector {
   return { re, im };
 }
 
-/** Temperature-scaled softmax over similarity logits. */
 export function softmaxTemp(sims: Float64Array, T = 1.0): Float64Array {
   T = Math.max(T, 1e-6);
   const n = sims.length;
@@ -272,21 +251,16 @@ export function softmaxTemp(sims: Float64Array, T = 1.0): Float64Array {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Convert [V, D] complex → [V, 2D] real with unit row norms.
- * Used for efficient cosine similarity: sims = vocab_norm @ query_2d.
- */
 export function stackAndUnitNorm(keys: ComplexVector[]): Float64Array[] {
-  const V = keys.length;
-  if (V === 0) return [];
+  if (keys.length === 0) return [];
   const D = keys[0].re.length;
   const D2 = D * 2;
-  const result: Float64Array[] = [];
+  const rows: Float64Array[] = [];
 
-  for (let v = 0; v < V; v++) {
+  for (const key of keys) {
     const row = new Float64Array(D2);
-    row.set(keys[v].re, 0);
-    row.set(keys[v].im, D);
+    row.set(key.re, 0);
+    row.set(key.im, D);
     let norm = 0;
     for (let d = 0; d < D2; d++) {
       norm += row[d] * row[d];
@@ -295,39 +269,50 @@ export function stackAndUnitNorm(keys: ComplexVector[]): Float64Array[] {
     for (let d = 0; d < D2; d++) {
       row[d] *= norm;
     }
-    result.push(row);
+    rows.push(row);
   }
-  return result;
+
+  return rows;
 }
 
 // ---------------------------------------------------------------------------
 // Bind / Unbind
 // ---------------------------------------------------------------------------
 
-/** Bind: element-wise complex product a * b. */
+/**
+ * Bind by phase addition.
+ *
+ * In split-complex form this is the same as element-wise complex
+ * multiplication.
+ */
 export function bind(a: ComplexVector, b: ComplexVector): ComplexVector {
   const D = a.re.length;
   const re = new Float64Array(D);
   const im = new Float64Array(D);
   for (let d = 0; d < D; d++) {
-    re[d] = a.re[d] * b.re[d] - a.im[d] * b.im[d];
-    im[d] = a.re[d] * b.im[d] + a.im[d] * b.re[d];
+    const phase = wrapPhase(phaseOf(a.re[d], a.im[d]) + phaseOf(b.re[d], b.im[d]));
+    const mag = Math.sqrt(
+      (a.re[d] * a.re[d] + a.im[d] * a.im[d]) *
+      (b.re[d] * b.re[d] + b.im[d] * b.im[d]),
+    );
+    re[d] = Math.cos(phase) * mag;
+    im[d] = Math.sin(phase) * mag;
   }
   return { re, im };
 }
 
-/** Unbind: m * conj(key). */
+/**
+ * Unbind by phase subtraction.
+ */
 export function unbind(m: ComplexVector, key: ComplexVector): ComplexVector {
   const D = m.re.length;
   const re = new Float64Array(D);
   const im = new Float64Array(D);
   for (let d = 0; d < D; d++) {
-    // conj(key) = (key.re, -key.im)
-    re[d] = m.re[d] * key.re[d] + m.im[d] * key.im[d];
-    im[d] = -m.re[d] * key.im[d] + m.im[d] * key.re[d];
+    const phase = wrapPhase(phaseOf(m.re[d], m.im[d]) - phaseOf(key.re[d], key.im[d]));
+    const mag = Math.sqrt(m.re[d] * m.re[d] + m.im[d] * m.im[d]);
+    re[d] = Math.cos(phase) * mag;
+    im[d] = Math.sin(phase) * mag;
   }
   return { re, im };
 }
-
-/** Create a seeded PRNG from a u32 seed. */
-export { mulberry32 };

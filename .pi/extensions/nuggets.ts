@@ -1,7 +1,8 @@
 /**
  * Nuggets Extension — Persistent holographic memory for pi
  *
- * Provides cross-session memory via the nuggets TypeScript library (HRR-backed storage).
+ * Provides cross-session memory via the nuggets TypeScript library
+ * (FHRR-backed facts + graph-backed notes).
  *
  * Features:
  * - LLM-callable `nuggets` tool (remember/recall/forget/list)
@@ -30,6 +31,11 @@ interface Fact {
 interface NuggetsDetails {
 	action: "remember" | "recall" | "forget" | "list";
 	facts: Record<string, string>;
+	error?: string;
+}
+
+interface NoteToolDetails {
+	action: "create" | "edit" | "link" | "search";
 	error?: string;
 }
 
@@ -69,6 +75,14 @@ function shelfFacts(nuggetName: string): Fact[] {
 	} catch {
 		return [];
 	}
+}
+
+function formatNoteMatches(query: string): string {
+	const matches = shelf.searchNotes(query, "memory", 5);
+	if (matches.length === 0) return `No notes found for: ${query}`;
+	return matches
+		.map((match) => `- [${match.note.id}] ${match.note.title}: ${match.note.content} [score=${match.score.toFixed(3)}]`)
+		.join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +180,29 @@ const NuggetsParams = Type.Object({
 	query: Type.Optional(Type.String({ description: "Search query (for recall)" })),
 });
 
+const CreateNoteParams = Type.Object({
+	title: Type.String({ description: "Short note title" }),
+	content: Type.String({ description: "Note body" }),
+	tags: Type.Optional(Type.Array(Type.String(), { description: "Optional note tags" })),
+});
+
+const AddLinkParams = Type.Object({
+	note1: Type.String({ description: "Source note id or exact title" }),
+	note2: Type.String({ description: "Target note id or exact title" }),
+	reason: Type.String({ description: "Why these notes are connected" }),
+});
+
+const EditNoteParams = Type.Object({
+	noteId: Type.String({ description: "Note id to edit" }),
+	newContent: Type.String({ description: "Replacement content" }),
+	title: Type.Optional(Type.String({ description: "Optional new title" })),
+	tags: Type.Optional(Type.Array(Type.String(), { description: "Optional replacement tags" })),
+});
+
+const SearchNotesParams = Type.Object({
+	query: Type.String({ description: "What to search for in the note graph" }),
+});
+
 export default function (pi: ExtensionAPI) {
 	// -------------------------------------------------------------------
 	// State reconstruction from session history
@@ -259,7 +296,7 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					// HRR-backed recall via shelf
+					// FHRR-backed recall via shelf
 					const result = shelfRecall(query);
 					if (result.found && result.answer) {
 						return {
@@ -269,6 +306,14 @@ export default function (pi: ExtensionAPI) {
 									text: `${result.answer}\n[confidence=${result.confidence.toFixed(3)}, source=${result.nugget_name || "memory"}]`,
 								},
 							],
+							details: { action: "recall", facts: factsToRecord() } as NuggetsDetails,
+						};
+					}
+
+					const noteResults = formatNoteMatches(query);
+					if (!noteResults.startsWith("No notes found")) {
+						return {
+							content: [{ type: "text", text: noteResults }],
 							details: { action: "recall", facts: factsToRecord() } as NuggetsDetails,
 						};
 					}
@@ -381,6 +426,90 @@ export default function (pi: ExtensionAPI) {
 					return new Text(text?.type === "text" ? text.text : summary, 0, 0);
 				}
 			}
+		},
+	});
+
+	pi.registerTool({
+		name: "createNote",
+		label: "Create Memory Note",
+		description: "Create a graph note in persistent Nuggets memory.",
+		promptSnippet: "createNote: add a new note to the memory graph",
+		promptGuidelines: [
+			"Use createNote for durable notes that are richer than a single fact",
+			"Keep titles short and content specific",
+		],
+		parameters: CreateNoteParams,
+
+		async execute(_toolCallId, params) {
+			const note = shelf.createNote("memory", params.title, params.content, params.tags ?? []);
+			return {
+				content: [{ type: "text", text: `Created note [${note.id}] ${note.title}` }],
+				details: { action: "create" } as NoteToolDetails,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "addLink",
+		label: "Link Memory Notes",
+		description: "Create a bidirectional link between two Nuggets notes.",
+		promptSnippet: "addLink: connect two memory notes with a reason",
+		parameters: AddLinkParams,
+
+		async execute(_toolCallId, params) {
+			const linked = shelf.addLink("memory", params.note1, params.note2, params.reason);
+			if (!linked) {
+				return {
+					content: [{ type: "text", text: "Could not link notes. Use note ids or exact titles." }],
+					details: { action: "link", error: "not found" } as NoteToolDetails,
+					isError: true,
+				};
+			}
+			return {
+				content: [{ type: "text", text: `Linked ${params.note1} ↔ ${params.note2}` }],
+				details: { action: "link" } as NoteToolDetails,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "editNote",
+		label: "Edit Memory Note",
+		description: "Rewrite a Nuggets graph note.",
+		promptSnippet: "editNote: update a persistent memory note",
+		parameters: EditNoteParams,
+
+		async execute(_toolCallId, params) {
+			const updated = shelf.editNote("memory", params.noteId, params.newContent, {
+				title: params.title,
+				tags: params.tags,
+			});
+			if (!updated) {
+				return {
+					content: [{ type: "text", text: `Note not found: ${params.noteId}` }],
+					details: { action: "edit", error: "not found" } as NoteToolDetails,
+					isError: true,
+				};
+			}
+			return {
+				content: [{ type: "text", text: `Updated note [${updated.id}] ${updated.title}` }],
+				details: { action: "edit" } as NoteToolDetails,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "searchNotes",
+		label: "Search Memory Notes",
+		description: "Search the Zettelkasten memory graph using text and FHRR similarity.",
+		promptSnippet: "searchNotes: search the memory graph",
+		parameters: SearchNotesParams,
+
+		async execute(_toolCallId, params) {
+			return {
+				content: [{ type: "text", text: formatNoteMatches(params.query) }],
+				details: { action: "search" } as NoteToolDetails,
+			};
 		},
 	});
 

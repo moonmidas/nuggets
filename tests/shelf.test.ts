@@ -114,4 +114,29 @@ describe("NuggetShelf", () => {
     expect(r.found).toBe(true);
     expect(["red", "blue"]).toContain(r.answer);
   });
+
+  it("creates and searches graph notes across the shelf", () => {
+    const shelf = new NuggetShelf({ saveDir: tmpDir, autoSave: false });
+    shelf.create("memory", { D: 512, banks: 2 });
+
+    const note = shelf.createNote("memory", "shopping list", "milk bread eggs", ["shopping"]);
+    const results = shelf.searchNotes("eggs");
+
+    expect(results[0].note.id).toBe(note.id);
+    expect(results[0].nugget_name).toBe("memory");
+  });
+
+  it("reflects and cleans memory notes safely", () => {
+    const shelf = new NuggetShelf({ saveDir: tmpDir, autoSave: false });
+    shelf.create("memory", { D: 512, banks: 2 });
+
+    shelf.createNote("memory", "shopping list", "milk bread");
+    shelf.createNote("memory", "shopping list", "milk bread");
+    shelf.createNote("memory", "tmp scratch", "");
+
+    const result = shelf.reflectAndCleanMemory("memory", 10);
+    expect(result.inspected).toBeGreaterThan(0);
+    expect(result.merged).toBeGreaterThanOrEqual(1);
+    expect(result.hidden).toBeGreaterThanOrEqual(1);
+  });
 });

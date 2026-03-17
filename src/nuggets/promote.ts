@@ -1,25 +1,28 @@
 /**
- * MEMORY.md promotion — bridge nuggets to Claude Code's native memory.
- *
- * Facts recalled 3+ times across sessions are promoted to MEMORY.md
- * for permanent context inclusion.
+ * MEMORY.md promotion — now sourced from the note graph.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from "node:fs";
-import { join, dirname } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
+import type { MemoryNote } from "./graph.js";
 import type { NuggetShelf } from "./shelf.js";
 
 const PROMOTE_THRESHOLD = 3;
 
 const MEMORY_MD_HEADER = `# Memory
 
-Auto-promoted from nuggets (3+ recalls across sessions).
+Auto-promoted from nuggets graph notes (3+ recalls across sessions).
 `;
 
 function detectMemoryDir(): string | null {
   const cwd = process.cwd();
-  // Claude Code convention: replace / with - and prepend -
   const safe = cwd.replace(/\//g, "-");
   const memoryDir = join(homedir(), ".claude", "projects", safe, "memory");
   const projectDir = dirname(memoryDir);
@@ -37,18 +40,13 @@ function parseMemoryMd(content: string): Sections {
 
   for (const line of content.split("\n")) {
     const stripped = line.trim();
-
-    // Section header
     const sectionMatch = stripped.match(/^##\s+(.+)$/);
     if (sectionMatch) {
       currentSection = sectionMatch[1].trim();
-      if (!(currentSection in sections)) {
-        sections[currentSection] = {};
-      }
+      sections[currentSection] ||= {};
       continue;
     }
 
-    // Fact entry: - **key**: value
     const factMatch = stripped.match(/^-\s+\*\*(.+?)\*\*:\s*(.+)$/);
     if (factMatch && currentSection) {
       sections[currentSection][factMatch[1].trim()] = factMatch[2].trim();
@@ -62,21 +60,18 @@ function renderMemoryMd(sections: Sections): string {
   const keys = Object.keys(sections);
   if (keys.length === 0) return MEMORY_MD_HEADER;
 
-  // Ordering: learnings first, preferences second, then alphabetical
   const priority = ["learnings", "preferences"];
   const ordered: string[] = [];
-  for (const p of priority) {
-    if (p in sections) ordered.push(p);
+  for (const item of priority) {
+    if (item in sections) ordered.push(item);
   }
-  const remaining = keys.filter((k) => !priority.includes(k)).sort();
-  ordered.push(...remaining);
+  ordered.push(...keys.filter((key) => !priority.includes(key)).sort());
 
   const lines = [MEMORY_MD_HEADER];
-  for (const sectionName of ordered) {
-    const facts = sections[sectionName];
-    const entries = Object.entries(facts);
+  for (const section of ordered) {
+    const entries = Object.entries(sections[section]);
     if (entries.length === 0) continue;
-    lines.push(`## ${sectionName}\n`);
+    lines.push(`## ${section}\n`);
     for (const [key, value] of entries) {
       lines.push(`- **${key}**: ${value}`);
     }
@@ -86,66 +81,54 @@ function renderMemoryMd(sections: Sections): string {
   return lines.join("\n");
 }
 
-/**
- * Promote facts with hits >= threshold to MEMORY.md.
- * Merges into existing MEMORY.md (idempotent). Returns count of
- * newly promoted facts.
- */
+function sectionForNote(note: MemoryNote, fallback: string): string {
+  if (note.tags.includes("preferences")) return "preferences";
+  if (note.tags.includes("learnings")) return "learnings";
+  return fallback;
+}
+
 export function promoteFacts(shelf: NuggetShelf): number {
   const memoryDir = detectMemoryDir();
   if (!memoryDir) return 0;
 
-  // Collect promotable facts
-  const candidates: Array<{ nuggetName: string; key: string; value: string }> = [];
+  const candidates: Array<{ section: string; title: string; content: string }> = [];
   for (const info of shelf.list()) {
-    const name = info.name;
-    try {
-      const nugget = shelf.get(name);
-      for (const fact of nugget.facts()) {
-        if ((fact.hits || 0) >= PROMOTE_THRESHOLD) {
-          candidates.push({ nuggetName: name, key: fact.key, value: fact.value });
-        }
-      }
-    } catch {
-      continue;
+    const notes = shelf.get(info.name).listNotes();
+    for (const note of notes) {
+      if (note.hidden) continue;
+      if ((note.hits || 0) < PROMOTE_THRESHOLD) continue;
+      candidates.push({
+        section: sectionForNote(note, info.name),
+        title: note.title,
+        content: note.content,
+      });
     }
   }
 
   if (candidates.length === 0) return 0;
 
-  // Load existing MEMORY.md
   const memoryPath = join(memoryDir, "MEMORY.md");
-  let existingContent = "";
-  if (existsSync(memoryPath)) {
-    existingContent = readFileSync(memoryPath, "utf-8");
-  }
-
+  const existingContent = existsSync(memoryPath)
+    ? readFileSync(memoryPath, "utf-8")
+    : "";
   const sections = existingContent ? parseMemoryMd(existingContent) : {};
 
-  // Merge candidates
   let newCount = 0;
-  for (const { nuggetName, key, value } of candidates) {
-    if (!(nuggetName in sections)) {
-      sections[nuggetName] = {};
-    }
-    const existing = sections[nuggetName][key];
-    if (existing !== value) {
-      sections[nuggetName][key] = value;
-      if (existing === undefined) newCount++;
+  for (const candidate of candidates) {
+    sections[candidate.section] ||= {};
+    const existing = sections[candidate.section][candidate.title];
+    if (existing !== candidate.content) {
+      sections[candidate.section][candidate.title] = candidate.content;
+      if (existing === undefined) newCount += 1;
     }
   }
 
-  if (newCount === 0 && existingContent) {
-    const newContent = renderMemoryMd(sections);
-    if (newContent === existingContent) return 0;
-  }
+  const rendered = renderMemoryMd(sections);
+  if (rendered === existingContent) return newCount;
 
-  // Atomic write
   mkdirSync(memoryDir, { recursive: true });
-  const tmpPath = memoryPath + ".tmp";
-  const newContent = renderMemoryMd(sections);
-  writeFileSync(tmpPath, newContent);
+  const tmpPath = `${memoryPath}.tmp`;
+  writeFileSync(tmpPath, rendered);
   renameSync(tmpPath, memoryPath);
-
   return newCount;
 }

@@ -1,13 +1,12 @@
 /**
- * NuggetShelf — multi-nugget manager.
- *
- * Organises multiple Nugget instances under a shared directory and
- * supports broadcast recall across all nuggets.
+ * NuggetShelf — multi-nugget manager plus graph-aware helpers.
  */
 
-import { readdirSync, unlinkSync, existsSync } from "node:fs";
+import { existsSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import type { MemoryNote, SearchNotesResult } from "./graph.js";
 import { Nugget, DEFAULT_SAVE_DIR } from "./memory.js";
+import { reflectAndCleanMemory as reflectNuggetMemory, type ReflectionResult } from "./rewrite.js";
 
 export class NuggetShelf {
   readonly saveDir: string;
@@ -19,8 +18,6 @@ export class NuggetShelf {
     this.autoSave = opts?.autoSave ?? true;
   }
 
-  // -- nugget lifecycle ----------------------------------------------------
-
   create(
     name: string,
     opts?: { D?: number; banks?: number; ensembles?: number },
@@ -28,7 +25,7 @@ export class NuggetShelf {
     if (this._nuggets.has(name)) {
       throw new Error(`Nugget ${JSON.stringify(name)} already exists`);
     }
-    const n = new Nugget({
+    const nugget = new Nugget({
       name,
       D: opts?.D ?? 16384,
       banks: opts?.banks ?? 4,
@@ -36,14 +33,14 @@ export class NuggetShelf {
       autoSave: this.autoSave,
       saveDir: this.saveDir,
     });
-    this._nuggets.set(name, n);
-    return n;
+    this._nuggets.set(name, nugget);
+    return nugget;
   }
 
   get(name: string): Nugget {
-    const n = this._nuggets.get(name);
-    if (!n) throw new Error(`Nugget ${JSON.stringify(name)} not found`);
-    return n;
+    const nugget = this._nuggets.get(name);
+    if (!nugget) throw new Error(`Nugget ${JSON.stringify(name)} not found`);
+    return nugget;
   }
 
   getOrCreate(name: string): Nugget {
@@ -57,17 +54,16 @@ export class NuggetShelf {
     }
     const path = join(this.saveDir, `${name}.nugget.json`);
     if (existsSync(path)) unlinkSync(path);
+    this.get(name).graph.removeAllNotes();
     this._nuggets.delete(name);
   }
 
   list(): Array<ReturnType<Nugget["status"]>> {
-    return [...this._nuggets.values()].map((n) => n.status());
+    return [...this._nuggets.values()].map((nugget) => nugget.status());
   }
 
-  // -- convenience pass-throughs -------------------------------------------
-
   remember(nuggetName: string, key: string, value: string): void {
-    this.get(nuggetName).remember(key, value);
+    this.getOrCreate(nuggetName).remember(key, value);
   }
 
   recall(
@@ -95,6 +91,7 @@ export class NuggetShelf {
         best = { ...result, nugget_name: name };
       }
     }
+
     return best;
   }
 
@@ -102,7 +99,58 @@ export class NuggetShelf {
     return this.get(nuggetName).forget(key);
   }
 
-  // -- persistence ---------------------------------------------------------
+  createNote(nuggetName: string, title: string, content: string, tags: string[] = []): MemoryNote {
+    return this.getOrCreate(nuggetName).createNote(title, content, tags);
+  }
+
+  editNote(
+    nuggetName: string,
+    noteId: string,
+    newContent: string,
+    updates?: { tags?: string[]; title?: string; hidden?: boolean; rewrittenAt?: string },
+  ): MemoryNote | null {
+    return this.get(nuggetName).editNote(noteId, newContent, updates);
+  }
+
+  addLink(nuggetName: string, note1: string, note2: string, reason: string): boolean {
+    return this.get(nuggetName).addLink(note1, note2, reason);
+  }
+
+  searchNotes(query: string, nuggetName?: string, limit = 5): Array<SearchNotesResult & { nugget_name: string }> {
+    if (nuggetName) {
+      return this.get(nuggetName)
+        .searchNotes(query, limit)
+        .map((result) => ({ ...result, nugget_name: nuggetName }));
+    }
+
+    const results: Array<SearchNotesResult & { nugget_name: string }> = [];
+    for (const [name, nugget] of this._nuggets) {
+      for (const result of nugget.searchNotes(query, limit)) {
+        results.push({ ...result, nugget_name: name });
+      }
+    }
+    return results.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  listNotes(nuggetName?: string, opts?: { includeHidden?: boolean }): Array<MemoryNote & { nugget_name: string }> {
+    if (nuggetName) {
+      return this.get(nuggetName)
+        .listNotes(opts)
+        .map((note) => ({ ...note, nugget_name: nuggetName }));
+    }
+
+    const notes: Array<MemoryNote & { nugget_name: string }> = [];
+    for (const [name, nugget] of this._nuggets) {
+      for (const note of nugget.listNotes(opts)) {
+        notes.push({ ...note, nugget_name: name });
+      }
+    }
+    return notes;
+  }
+
+  reflectAndCleanMemory(nuggetName?: string, limit = 10): ReflectionResult {
+    return reflectNuggetMemory(this, { nuggetName, limit });
+  }
 
   loadAll(): void {
     if (!existsSync(this.saveDir)) return;
@@ -110,8 +158,8 @@ export class NuggetShelf {
       if (!fname.endsWith(".nugget.json")) continue;
       const path = join(this.saveDir, fname);
       try {
-        const n = Nugget.load(path, { autoSave: this.autoSave });
-        this._nuggets.set(n.name, n);
+        const nugget = Nugget.load(path, { autoSave: this.autoSave });
+        this._nuggets.set(nugget.name, nugget);
       } catch {
         // skip corrupt files
       }
@@ -119,8 +167,8 @@ export class NuggetShelf {
   }
 
   saveAll(): void {
-    for (const n of this._nuggets.values()) {
-      n.save();
+    for (const nugget of this._nuggets.values()) {
+      nugget.save();
     }
   }
 

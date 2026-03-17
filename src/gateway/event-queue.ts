@@ -4,7 +4,7 @@ import pino from "pino";
 const log = pino({ name: "event-queue" });
 
 export interface ProactiveEvent {
-  type: "cron" | "heartbeat" | "timer" | "webhook";
+  type: "cron" | "heartbeat" | "timer" | "webhook" | "maintenance";
   jid: string;
   prompt: string;
   metadata?: Record<string, unknown>;
@@ -12,8 +12,6 @@ export interface ProactiveEvent {
 
 /**
  * Central event queue for all proactive triggers.
- * Cron, heartbeat, and timers push events here.
- * The router subscribes and handles them like WhatsApp messages.
  */
 export class EventQueue extends EventEmitter {
   push(event: ProactiveEvent): void {

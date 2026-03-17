@@ -16,7 +16,7 @@ afterEach(() => {
 
 describe("Nugget", () => {
   it("remembers and recalls a fact", () => {
-    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("color", "blue");
     const result = n.recall("color");
     expect(result.found).toBe(true);
@@ -25,7 +25,7 @@ describe("Nugget", () => {
   });
 
   it("upserts on duplicate key", () => {
-    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("color", "blue");
     n.remember("color", "red");
     expect(n.facts()).toHaveLength(1);
@@ -34,7 +34,7 @@ describe("Nugget", () => {
   });
 
   it("forgets a fact", () => {
-    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("color", "blue");
     expect(n.forget("color")).toBe(true);
     expect(n.facts()).toHaveLength(0);
@@ -42,7 +42,7 @@ describe("Nugget", () => {
   });
 
   it("clears all facts", () => {
-    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("a", "1");
     n.remember("b", "2");
     n.clear();
@@ -50,7 +50,7 @@ describe("Nugget", () => {
   });
 
   it("returns correct status", () => {
-    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("a", "1");
     const s = n.status();
     expect(s.name).toBe("test");
@@ -75,7 +75,7 @@ describe("Nugget", () => {
   });
 
   it("tracks hit counts per session", () => {
-    const n = new Nugget({ name: "hits", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "hits", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("key", "value");
 
     n.recall("key", "session-1");
@@ -87,7 +87,7 @@ describe("Nugget", () => {
   });
 
   it("enforces max_facts limit", () => {
-    const n = new Nugget({ name: "limited", D: 512, banks: 2, autoSave: false, maxFacts: 3 });
+    const n = new Nugget({ name: "limited", D: 512, banks: 2, autoSave: false, maxFacts: 3, saveDir: tmpDir });
     n.remember("a", "1");
     n.remember("b", "2");
     n.remember("c", "3");
@@ -97,7 +97,7 @@ describe("Nugget", () => {
   });
 
   it("handles multiple facts with distinct values", () => {
-    const n = new Nugget({ name: "multi", D: 1024, banks: 4, autoSave: false });
+    const n = new Nugget({ name: "multi", D: 1024, banks: 4, autoSave: false, saveDir: tmpDir });
     n.remember("name", "Alice");
     n.remember("pet", "cat");
     n.remember("city", "London");
@@ -116,7 +116,7 @@ describe("Nugget", () => {
   });
 
   it("fuzzy matches keys", () => {
-    const n = new Nugget({ name: "fuzzy", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "fuzzy", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("favorite color", "blue");
 
     // Substring match
@@ -126,17 +126,49 @@ describe("Nugget", () => {
   });
 
   it("returns not-found for unknown queries", () => {
-    const n = new Nugget({ name: "empty", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "empty", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     const result = n.recall("anything");
     expect(result.found).toBe(false);
     expect(result.answer).toBeNull();
   });
 
   it("ignores empty key/value on remember", () => {
-    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false });
+    const n = new Nugget({ name: "test", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
     n.remember("", "value");
     n.remember("key", "");
     n.remember("  ", "value");
     expect(n.facts()).toHaveLength(0);
+  });
+
+  it("mirrors facts into graph notes and can search them", () => {
+    const n = new Nugget({ name: "graph", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
+    n.remember("favorite color", "blue");
+
+    const notes = n.listNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0].title).toBe("favorite color");
+    expect(notes[0].content).toBe("blue");
+
+    const matches = n.searchNotes("color");
+    expect(matches[0].note.id).toBe(notes[0].id);
+  });
+
+  it("edits fact notes and keeps the fact API in sync", () => {
+    const n = new Nugget({ name: "graph", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
+    n.remember("favorite color", "blue");
+    const note = n.listNotes()[0];
+
+    n.editNote(note.id, "green");
+    expect(n.recall("favorite color").answer).toBe("green");
+  });
+
+  it("creates and updates free-form notes", () => {
+    const n = new Nugget({ name: "graph", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
+    const note = n.createNote("shopping list", "milk\nmilk\nbread", ["personal"]);
+    const updated = n.editNote(note.id, "milk\nbread\neggs", { tags: ["personal", "shopping"] });
+
+    expect(updated?.content).toBe("milk\nbread\neggs");
+    expect(updated?.tags).toContain("shopping");
+    expect(n.searchNotes("eggs")[0].note.id).toBe(note.id);
   });
 });

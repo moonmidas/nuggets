@@ -1,6 +1,11 @@
-# Nuggets — Holographic Memory
+# Nuggets — FHRR Memory + Living Note Graph
 
-This project uses `nuggets` for persistent holographic memory. The `nuggets` CLI is installed and available.
+This project uses `nuggets` for persistent memory.
+
+The memory system now has three layers:
+- FHRR-backed fact recall for fast `remember` / `recall` / `forget`
+- A Zettelkasten-style graph in `~/.nuggets/graph/graph.json`
+- A daily reflection pass that rewrites, merges, tags, and links notes
 
 ## When to use Nuggets
 
@@ -8,7 +13,6 @@ This project uses `nuggets` for persistent holographic memory. The `nuggets` CLI
 ```bash
 nuggets recall "what you're looking for"
 ```
-If found, use the answer instead of running Grep/Glob/Read.
 
 **After discovering something useful**, cache it:
 ```bash
@@ -23,18 +27,26 @@ nuggets remember <nugget> "<key>" "<value>"
 - User preferences: `nuggets remember prefs "style" "2-space indent, no semicolons"`
 - Bug fixes: `nuggets remember debug "CORS error" "add origin to allowlist in config.ts"`
 
+## When note-level memory is better
+
+Use the graph layer when the memory is more than a one-line fact:
+- A durable note with a title and paragraph of context
+- Something that should link to other notes
+- Something likely to be rewritten or merged later
+- Something the agent should revisit during daily cleanup
+
 ## What NOT to remember
 
-- Anything longer than a sentence (values should be short)
-- Temporary context that won't matter next session
-- Information already in AGENTS.md (don't duplicate)
+- Anything longer than a short paragraph in the fact layer
+- Temporary context that will not matter next session
+- Information already in this file
 
 ## Commands
 
 ```bash
-nuggets remember <nugget> <key> <value>   # Store (auto-creates nugget)
+nuggets remember <nugget> <key> <value>   # Store or update a fact
 nuggets recall <query>                     # Search all nuggets
-nuggets recall <query> --nugget <name>     # Search specific nugget
+nuggets recall <query> --nugget <name>     # Search one nugget
 nuggets forget <nugget> <key>              # Remove a fact
 nuggets list                               # Show all nuggets
 nuggets facts <nugget>                     # Show facts in a nugget

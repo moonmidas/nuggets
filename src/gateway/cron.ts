@@ -1,30 +1,42 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import pino from "pino";
-import { GATEWAY_DIR, CRON_EVAL_INTERVAL_MS } from "./config.js";
+import {
+  CRON_EVAL_INTERVAL_MS,
+  GATEWAY_DIR,
+  MEMORY_REFLECTION_HOUR,
+  MEMORY_REFLECTION_MAX_NOTES,
+  MEMORY_REFLECTION_MINUTE,
+} from "./config.js";
 import { EventQueue } from "./event-queue.js";
 
 const log = pino({ name: "cron" });
 
+const DAILY_MEMORY_REFLECTION_PROMPT = `Run reflectAndCleanMemory() to maintain the memory graph. Inspect up to ${MEMORY_REFLECTION_MAX_NOTES} notes, rewrite stale notes, merge duplicates, improve tags and links, and archive low-value notes. Reply with exactly NOTHING unless the user needs to know about a meaningful cleanup outcome.`;
+
 export interface CronJob {
   id: string;
   jid: string;
-  cron: string; // "minute hour dom month dow" (standard 5-field)
+  cron: string;
   prompt: string;
   enabled: boolean;
-  oneShot: boolean; // if true, delete after firing
+  oneShot: boolean;
   createdAt: string;
+  system?: "memory_reflection";
+  hidden?: boolean;
 }
 
 const CRON_DIR = resolve(GATEWAY_DIR, "cron");
 const JOBS_FILE = resolve(CRON_DIR, "jobs.json");
 const REQUESTS_FILE = resolve(CRON_DIR, "requests.jsonl");
 
-/**
- * Simple cron scheduler with persistent JSON job store.
- * Evaluates jobs every CRON_EVAL_INTERVAL_MS and pushes matching events.
- */
 export class CronScheduler {
   private jobs: CronJob[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -38,16 +50,15 @@ export class CronScheduler {
     this.load();
   }
 
-  /** Set the default JID for requests that don't specify one (single-user mode) */
   setDefaultJid(jid: string): void {
     this.defaultJid = jid;
+    this.ensureDailyMemoryReflection(jid);
   }
 
   start(): void {
     if (this.timer) return;
     log.info({ jobCount: this.jobs.length }, "Cron scheduler started");
     this.timer = setInterval(() => this.evaluate(), CRON_EVAL_INTERVAL_MS);
-    // Watch for schedule requests from Pi extension
     this.lastRequestSize = this.getRequestFileSize();
     this.requestWatcher = setInterval(() => this.processRequests(), 5000);
   }
@@ -63,7 +74,13 @@ export class CronScheduler {
     }
   }
 
-  addJob(jid: string, cron: string, prompt: string, oneShot = false): CronJob {
+  addJob(
+    jid: string,
+    cron: string,
+    prompt: string,
+    oneShot = false,
+    extras?: { system?: "memory_reflection"; hidden?: boolean },
+  ): CronJob {
     const job: CronJob = {
       id: randomUUID().slice(0, 8),
       jid,
@@ -72,15 +89,17 @@ export class CronScheduler {
       enabled: true,
       oneShot,
       createdAt: new Date().toISOString(),
+      system: extras?.system,
+      hidden: extras?.hidden ?? false,
     };
     this.jobs.push(job);
     this.save();
-    log.info({ id: job.id, jid, cron, oneShot }, "Job added");
+    log.info({ id: job.id, jid, cron, oneShot, system: job.system }, "Job added");
     return job;
   }
 
   removeJob(id: string): boolean {
-    const idx = this.jobs.findIndex((j) => j.id === id);
+    const idx = this.jobs.findIndex((job) => job.id === id);
     if (idx === -1) return false;
     this.jobs.splice(idx, 1);
     this.save();
@@ -89,20 +108,32 @@ export class CronScheduler {
   }
 
   listJobs(jid?: string): CronJob[] {
-    if (jid) return this.jobs.filter((j) => j.jid === jid);
-    return [...this.jobs];
+    const visible = this.jobs.filter((job) => !job.hidden);
+    if (jid) return visible.filter((job) => job.jid === jid);
+    return [...visible];
   }
 
   getJob(id: string): CronJob | undefined {
-    return this.jobs.find((j) => j.id === id);
+    return this.jobs.find((job) => job.id === id);
+  }
+
+  private ensureDailyMemoryReflection(jid: string): void {
+    const existing = this.jobs.find((job) =>
+      job.jid === jid && job.system === "memory_reflection"
+    );
+    if (existing) return;
+
+    const cron = `${MEMORY_REFLECTION_MINUTE} ${MEMORY_REFLECTION_HOUR} * * *`;
+    this.addJob(jid, cron, DAILY_MEMORY_REFLECTION_PROMPT, false, {
+      system: "memory_reflection",
+      hidden: true,
+    });
   }
 
   private evaluate(): void {
     const now = new Date();
     const currentMinute = now.getFullYear() * 1e8 + now.getMonth() * 1e6 +
       now.getDate() * 1e4 + now.getHours() * 100 + now.getMinutes();
-
-    // Only evaluate once per minute
     if (currentMinute === this.lastEvalMinute) return;
     this.lastEvalMinute = currentMinute;
 
@@ -110,32 +141,33 @@ export class CronScheduler {
 
     for (const job of this.jobs) {
       if (!job.enabled) continue;
+      if (!matchesCron(job.cron, now)) continue;
 
-      if (matchesCron(job.cron, now)) {
-        log.info({ id: job.id, jid: job.jid, cron: job.cron }, "Cron job fired");
-        this.queue.push({
-          type: job.oneShot ? "timer" : "cron",
-          jid: job.jid,
-          prompt: job.prompt,
-          metadata: { cronJobId: job.id },
-        });
+      log.info({ id: job.id, jid: job.jid, cron: job.cron, system: job.system }, "Cron job fired");
+      this.queue.push({
+        type: job.system === "memory_reflection"
+          ? "maintenance"
+          : (job.oneShot ? "timer" : "cron"),
+        jid: job.jid,
+        prompt: job.prompt,
+        metadata: {
+          cronJobId: job.id,
+          system: job.system,
+        },
+      });
 
-        if (job.oneShot) {
-          toRemove.push(job.id);
-        }
-      }
+      if (job.oneShot) toRemove.push(job.id);
     }
 
     if (toRemove.length > 0) {
-      this.jobs = this.jobs.filter((j) => !toRemove.includes(j.id));
+      this.jobs = this.jobs.filter((job) => !toRemove.includes(job.id));
       this.save();
     }
   }
 
   private getRequestFileSize(): number {
     try {
-      const stat = statSync(REQUESTS_FILE);
-      return stat.size;
+      return statSync(REQUESTS_FILE).size;
     } catch {
       return 0;
     }
@@ -148,18 +180,18 @@ export class CronScheduler {
     try {
       const data = readFileSync(REQUESTS_FILE, "utf-8");
       const lines = data.trim().split("\n").filter(Boolean);
-
-      // Process only new lines
-      const allPrevious = this.lastRequestSize > 0
-        ? readFileSync(REQUESTS_FILE, "utf-8").substring(0, this.lastRequestSize).trim().split("\n").filter(Boolean).length
+      const previousLines = this.lastRequestSize > 0
+        ? readFileSync(REQUESTS_FILE, "utf-8")
+          .substring(0, this.lastRequestSize)
+          .trim()
+          .split("\n")
+          .filter(Boolean).length
         : 0;
-
-      const newLines = lines.slice(allPrevious);
+      const newLines = lines.slice(previousLines);
 
       for (const line of newLines) {
         try {
-          const request = JSON.parse(line);
-          this.handleRequest(request);
+          this.handleRequest(JSON.parse(line));
         } catch (err) {
           log.error({ line, err }, "Invalid schedule request");
         }
@@ -206,8 +238,7 @@ export class CronScheduler {
       return;
     }
     try {
-      const data = readFileSync(JOBS_FILE, "utf-8");
-      this.jobs = JSON.parse(data);
+      this.jobs = JSON.parse(readFileSync(JOBS_FILE, "utf-8"));
       log.info({ count: this.jobs.length }, "Loaded cron jobs");
     } catch (err) {
       log.error({ err }, "Failed to load cron jobs — starting fresh");
@@ -220,11 +251,6 @@ export class CronScheduler {
   }
 }
 
-/**
- * Match a 5-field cron expression against a Date.
- * Fields: minute hour day-of-month month day-of-week
- * Supports: wildcards, specific numbers, comma lists, ranges (1-5), steps
- */
 function matchesCron(expr: string, date: Date): boolean {
   const fields = expr.trim().split(/\s+/);
   if (fields.length !== 5) return false;
@@ -250,27 +276,22 @@ function matchesField(
 ): boolean {
   if (field === "*") return true;
 
-  // Handle step: */5 or 1-10/2
   if (field.includes("/")) {
     const [range, stepStr] = field.split("/");
     const step = parseInt(stepStr, 10);
-    if (isNaN(step) || step <= 0) return false;
-
-    if (range === "*") {
-      return (value - min) % step === 0;
-    }
-    // Range with step: 1-30/5
+    if (Number.isNaN(step) || step <= 0) return false;
+    if (range === "*") return (value - min) % step === 0;
     const [lo, hi] = range.split("-").map(Number);
     return value >= lo && value <= hi && (value - lo) % step === 0;
   }
 
-  // Handle comma-separated: 1,15,30
   const parts = field.split(",");
   return parts.some((part) => {
     if (part.includes("-")) {
       const [lo, hi] = part.split("-").map(Number);
       return value >= lo && value <= hi;
     }
-    return parseInt(part, 10) === value;
+    const num = parseInt(part, 10);
+    return !Number.isNaN(num) && num >= min && num <= max && num === value;
   });
 }

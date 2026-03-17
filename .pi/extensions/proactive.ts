@@ -1,18 +1,11 @@
 /**
- * Proactive Extension — Schedule future messages via the gateway
- *
- * Gives Pi tools to schedule reminders, set timers, and manage scheduled jobs.
- * Communicates with the gateway by writing to .gateway/cron/requests.jsonl.
- * The gateway watches this file and processes requests.
+ * Proactive Extension — scheduling plus quiet memory maintenance.
  */
 
 import { StringEnum } from "@mariozechner/pi-ai";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-
-// ---------------------------------------------------------------------------
-// Request file bridge — writes to .gateway/cron/requests.jsonl
-// ---------------------------------------------------------------------------
+import { NuggetShelf, promoteFacts } from "../../src/nuggets/index.js";
 
 const REQUESTS_FILE = ".gateway/cron/requests.jsonl";
 
@@ -44,9 +37,12 @@ async function writeRequest(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Extension entry point
-// ---------------------------------------------------------------------------
+function loadShelf(): NuggetShelf {
+  const shelf = new NuggetShelf();
+  shelf.loadAll();
+  shelf.getOrCreate("memory");
+  return shelf;
+}
 
 const ScheduleParams = Type.Object({
   action: StringEnum(["create", "delete", "list"] as const),
@@ -64,15 +60,19 @@ const ScheduleParams = Type.Object({
   })),
 });
 
+const ReflectParams = Type.Object({
+  limit: Type.Optional(Type.Number({
+    description: "Maximum notes to inspect. Defaults to 10.",
+  })),
+});
+
 export default function proactive(pi: ExtensionAPI) {
   pi.registerTool({
     name: "schedule",
     label: "Schedule Message",
     description:
       "Schedule future messages, reminders, or follow-ups. " +
-      "Use when the user asks to be reminded, wants a check-in later, or needs recurring messages. " +
-      'Cron format: "minute hour day-of-month month day-of-week". ' +
-      'Examples: "0 9 * * *" (daily 9am), "30 14 * * 1-5" (weekdays 2:30pm), "0 */2 * * *" (every 2h).',
+      'Cron format: "minute hour day-of-month month day-of-week".',
     promptSnippet: "schedule: create/delete/list scheduled messages and reminders",
     promptGuidelines: [
       'Use schedule to create reminders when users say "remind me", "check back", "follow up"',
@@ -81,7 +81,7 @@ export default function proactive(pi: ExtensionAPI) {
     ],
     parameters: ScheduleParams,
 
-    async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+    async execute(_toolCallId, params) {
       const { action } = params;
 
       if (action === "create") {
@@ -147,29 +147,28 @@ export default function proactive(pi: ExtensionAPI) {
         try {
           const result = await pi.exec("cat", [".gateway/cron/jobs.json"], { timeout: 3000 });
           if (result.code !== 0) {
-            return {
-              content: [{ type: "text", text: "No schedules found." }],
-            };
+            return { content: [{ type: "text", text: "No schedules found." }] };
           }
 
           const jobs = JSON.parse(result.stdout);
           if (!Array.isArray(jobs) || jobs.length === 0) {
-            return {
-              content: [{ type: "text", text: "No active schedules." }],
-            };
+            return { content: [{ type: "text", text: "No active schedules." }] };
           }
 
-          const lines = jobs.map((j: any) =>
-            `- [${j.id}] ${j.cron} → "${j.prompt}" ${j.oneShot ? "(one-shot)" : "(recurring)"}${j.enabled ? "" : " (disabled)"}`,
+          const visible = jobs.filter((job: any) => !job.hidden);
+          if (visible.length === 0) {
+            return { content: [{ type: "text", text: "No active schedules." }] };
+          }
+
+          const lines = visible.map((job: any) =>
+            `- [${job.id}] ${job.cron} -> "${job.prompt}" ${job.oneShot ? "(one-shot)" : "(recurring)"}${job.enabled ? "" : " (disabled)"}`,
           );
 
           return {
             content: [{ type: "text", text: `Active schedules:\n${lines.join("\n")}` }],
           };
         } catch {
-          return {
-            content: [{ type: "text", text: "No schedules found." }],
-          };
+          return { content: [{ type: "text", text: "No schedules found." }] };
         }
       }
 
@@ -180,18 +179,54 @@ export default function proactive(pi: ExtensionAPI) {
     },
   });
 
-  // Inject proactive capabilities into system prompt
-  pi.on("before_agent_start", async (event, _ctx) => {
+  pi.registerTool({
+    name: "reflectAndCleanMemory",
+    label: "Reflect And Clean Memory",
+    description:
+      "Run a safe maintenance pass over the Nuggets note graph. " +
+      "It rewrites stale notes, merges near-duplicates, improves tags and links, and archives low-value notes.",
+    promptSnippet: "reflectAndCleanMemory: run a safe daily memory cleanup pass",
+    promptGuidelines: [
+      "Use this after important work or when proactive maintenance asks for it",
+      "It inspects at most 10 notes by default",
+      "Prefer this over ad-hoc note cleanup",
+    ],
+    parameters: ReflectParams,
+
+    async execute(_toolCallId, params) {
+      const shelf = loadShelf();
+      const summary = shelf.reflectAndCleanMemory("memory", params.limit ?? 10);
+      shelf.saveAll();
+      try {
+        promoteFacts(shelf);
+      } catch {
+        // Promotion is best-effort only.
+      }
+
+      const headline =
+        `Memory cleanup complete: inspected ${summary.inspected}, ` +
+        `rewrote ${summary.rewritten}, merged ${summary.merged}, ` +
+        `hid ${summary.hidden}, tagged ${summary.tagged}, linked ${summary.linked}.`;
+      const details = summary.changes
+        .slice(0, 8)
+        .map((change) => `- [${change.noteId}] ${change.type}: ${change.detail}`)
+        .join("\n");
+
+      return {
+        content: [{ type: "text", text: details ? `${headline}\n${details}` : headline }],
+      };
+    },
+  });
+
+  pi.on("before_agent_start", async (event) => {
     return {
       systemPrompt: event.systemPrompt + `\n\n## Proactive Capabilities
 
 You can schedule future messages and reminders using the \`schedule\` tool.
-When a user says "remind me", "check back later", "follow up on this", or similar — use the schedule tool to create a cron job.
+You can maintain your memory graph with \`reflectAndCleanMemory\`.
 
-Examples:
-- "Remind me to exercise at 7am" → schedule with cron "0 7 * * *", one_shot=false
-- "Check on the deployment in 30 minutes" → calculate the cron for 30 min from now, one_shot=true
-- "Send me a quote every morning" → schedule with cron "0 8 * * *"`,
+When a user says "remind me", "check back later", or "follow up", use the schedule tool.
+When a proactive maintenance prompt asks you to clean memory, run \`reflectAndCleanMemory\` and reply with exactly NOTHING unless there is something the user really needs to hear.`,
     };
   });
 }
