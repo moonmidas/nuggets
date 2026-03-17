@@ -17,6 +17,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
   private buffer = "";
   private nextId = 1;
   private resolvedProvider: string;
+  private processing = false;
   private pending = new Map<number, {
     resolve: (result: PromptResult) => void;
     reject: (err: Error) => void;
@@ -106,7 +107,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
   async promptAndWait(
     message: string,
     images?: string[],
-    idleTimeout = 300_000, // 5 min of silence = timeout (not total time)
+    idleTimeout = 43_200_000, // 12 hours of silence = timeout (not total time)
   ): Promise<PromptResult> {
     if (!this.alive) throw new Error("Pi process not running");
 
@@ -114,9 +115,18 @@ export class PiRpc extends EventEmitter implements AgentSession {
     const req: Record<string, unknown> = { id, type: "prompt", message };
     if (images?.length) req.images = images;
 
+    // If Pi is already processing, tell it to queue this message
+    if (this.processing) {
+      req.streamingBehavior = "followUp";
+      log.info({ id }, "Pi busy — sending as followUp");
+    }
+
+    this.processing = true;
+
     return new Promise<PromptResult>((resolve, reject) => {
       const startTimer = () => setTimeout(() => {
         this.pending.delete(id);
+        this.processing = this.pending.size > 0;
         reject(new Error(`Pi prompt timed out after ${idleTimeout}ms of inactivity`));
       }, idleTimeout);
 
@@ -229,6 +239,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
         const errText = typeof event.error === "string" ? event.error : "Unknown Pi error";
         if (pending.timer) clearTimeout(pending.timer);
         this.pending.delete(pendingKey!);
+        this.processing = this.pending.size > 0;
         log.error({ id: pendingKey, error: errText }, "Pi prompt error");
         pending.resolve({ events: pending.events, text: `Error: ${errText}` });
         return;
@@ -248,6 +259,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
         }
         if (pending.timer) clearTimeout(pending.timer);
         this.pending.delete(pendingKey!);
+        this.processing = this.pending.size > 0;
         log.info({ id: pendingKey, textLen: text.length }, "Pi prompt complete");
         pending.resolve({ events: pending.events, text });
       }
@@ -480,5 +492,6 @@ export class PiRpc extends EventEmitter implements AgentSession {
       pending.reject(err);
     }
     this.pending.clear();
+    this.processing = false;
   }
 }

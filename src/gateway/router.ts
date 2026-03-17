@@ -71,6 +71,7 @@ async function handleMessage(
     log.info({ jid, responseLen: response.length }, "Reply sent");
   } catch (err) {
     log.error({ jid, err }, "Error handling message");
+    pool.kill(jid);
     try {
       await send(jid, { text: "Sorry, something went wrong. Please try again." });
     } catch (sendErr) {
