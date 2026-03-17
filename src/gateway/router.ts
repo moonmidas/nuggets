@@ -3,6 +3,8 @@ import { AgentPool } from "./agent-pool.js";
 import { EventQueue, type ProactiveEvent } from "./event-queue.js";
 import { HeartbeatManager } from "./heartbeat.js";
 import { parseOutboundMessage, type SendFn } from "./messages.js";
+import type { IncomingMessage } from "./progress.js";
+import { shouldWaitForUser } from "./progress.js";
 
 const log = pino({ name: "router" });
 
@@ -32,24 +34,31 @@ export function createRouter(
     );
   });
 
-  return async (jid: string, text: string): Promise<void> => {
+  return async (message: IncomingMessage): Promise<void> => {
+    const { conversationId, text } = message;
     // Touch heartbeat on every incoming message
-    heartbeat.register(jid);
-    enqueue(jid, () => handleMessage(getSend(), pool, jid, text));
+    heartbeat.register(conversationId);
+    enqueue(conversationId, () => handleMessage(getSend(), pool, message));
   };
 }
 
 async function handleMessage(
   send: SendFn,
   pool: AgentPool,
-  jid: string,
-  text: string,
+  message: IncomingMessage,
 ): Promise<void> {
+  const jid = message.conversationId;
+  const progress = message.progress;
+
   try {
+    await progress?.thinking();
+
     const rpc = pool.getOrCreate(jid);
     pool.markBusy(jid);
 
-    const result = await rpc.promptAndWait(text);
+    const result = await rpc.promptAndWait(message.text, {
+      onEvent: (event) => progress?.observe(event),
+    });
     let response = result.text.trim();
 
     if (!response) {
@@ -66,18 +75,31 @@ async function handleMessage(
       response = "(No response from agent)";
     }
 
+    await progress?.packaging();
     await send(jid, parseOutboundMessage(response));
+    if (shouldWaitForUser(response)) {
+      await progress?.waitingForUser();
+    } else {
+      await progress?.complete();
+    }
 
     log.info({ jid, responseLen: response.length }, "Reply sent");
   } catch (err) {
     log.error({ jid, err }, "Error handling message");
     pool.kill(jid);
+    const errorText = err instanceof Error ? err.message : "";
+    if (/permission|forbidden|unauthorized|auth/i.test(errorText)) {
+      await progress?.waitingOnPermission();
+    } else {
+      await progress?.fail();
+    }
     try {
       await send(jid, { text: "Sorry, something went wrong. Please try again." });
     } catch (sendErr) {
       log.error({ jid, sendErr }, "Failed to send error message");
     }
   } finally {
+    await progress?.dispose();
     pool.markIdle(jid);
   }
 }

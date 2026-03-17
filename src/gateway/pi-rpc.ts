@@ -4,7 +4,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
-import type { AgentSession, PromptResult, RpcEvent } from "./agent-session.js";
+import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
 
 const log = pino({ name: "pi-rpc" });
 
@@ -26,6 +26,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
     completedAssistantText: string;
     assistantStopReason: string;
     assistantErrorMessage: string;
+    onEvent?: (event: RpcEvent) => void | Promise<void>;
     timer?: ReturnType<typeof setTimeout>;
     resetTimer?: () => ReturnType<typeof setTimeout>;
   }>();
@@ -106,14 +107,14 @@ export class PiRpc extends EventEmitter implements AgentSession {
 
   async promptAndWait(
     message: string,
-    images?: string[],
-    idleTimeout = 43_200_000, // 12 hours of silence = timeout (not total time)
+    options: PromptOptions = {},
   ): Promise<PromptResult> {
     if (!this.alive) throw new Error("Pi process not running");
 
     const id = this.nextId++;
     const req: Record<string, unknown> = { id, type: "prompt", message };
-    if (images?.length) req.images = images;
+    if (options.images?.length) req.images = options.images;
+    const idleTimeout = options.idleTimeout ?? 43_200_000; // 12 hours of silence = timeout (not total time)
 
     // If Pi is already processing, tell it to queue this message
     if (this.processing) {
@@ -139,6 +140,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
         completedAssistantText: "",
         assistantStopReason: "",
         assistantErrorMessage: "",
+        onEvent: options.onEvent,
         timer,
         resetTimer: startTimer,
       });
@@ -207,6 +209,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
 
     if (pending) {
       pending.events.push(event);
+      void pending.onEvent?.(event);
 
       // Reset idle timer — Pi is still active
       if (pending.resetTimer) {

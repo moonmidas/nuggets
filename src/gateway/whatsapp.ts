@@ -16,13 +16,14 @@ import {
   buildUnsupportedAttachmentNotice,
   type OutboundMessage,
 } from "./messages.js";
+import type { IncomingMessage } from "./progress.js";
 
 const log = pino({ name: "whatsapp" });
 
 /** Message IDs sent by the bot — used to avoid processing our own replies */
 const sentMessageIds = new Set<string>();
 
-export type MessageHandler = (jid: string, text: string) => Promise<void>;
+export type MessageHandler = (message: IncomingMessage) => Promise<void>;
 
 export interface WhatsAppConnection {
   sock: WASocket;
@@ -136,7 +137,7 @@ export async function connectWhatsApp(
         }
 
         log.info({ jid, text: text.slice(0, 80) }, "Incoming message");
-        onMessage(whatsappConversationId(jid), text).catch((err) => {
+        onMessage({ conversationId: whatsappConversationId(jid), text }).catch((err) => {
           log.error({ jid, err }, "Message handler error");
         });
       }

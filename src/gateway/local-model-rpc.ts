@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import pino from "pino";
-import type { AgentSession, PromptResult, RpcEvent } from "./agent-session.js";
+import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
 
 const log = pino({ name: "local-model-rpc" });
 const SESSION_FILE = "local-model-session.json";
@@ -45,8 +45,7 @@ export class LocalModelRpc implements AgentSession {
 
   async promptAndWait(
     message: string,
-    _images?: string[],
-    _idleTimeout = 300_000,
+    options: PromptOptions = {},
   ): Promise<PromptResult> {
     if (!this.alive) {
       throw new Error("Local model session stopped");
@@ -107,6 +106,9 @@ export class LocalModelRpc implements AgentSession {
       { type: "response", provider: this.options.provider, model: this.options.model },
       { type: "agent_message", text },
     ];
+    for (const event of events) {
+      void options.onEvent?.(event);
+    }
 
     return { events, text };
   }

@@ -12,15 +12,16 @@ import {
   splitMessage,
   type OutboundMessage,
 } from "./messages.js";
+import { ProgressController, type IncomingMessage, type ProgressTransport } from "./progress.js";
+import { DiscordRestClient } from "./discord-rest.js";
 
 const log = pino({ name: "discord" });
-const API_BASE = "https://discord.com/api/v10";
 const GATEWAY_VERSION = 10;
 const DISCORD_MAX_LENGTH = 2000;
 const TYPING_INTERVAL_MS = 8000;
 const MAX_ATTACHMENTS = 10;
 
-export type DiscordMessageHandler = (conversationId: string, text: string) => Promise<void>;
+export type DiscordMessageHandler = (message: IncomingMessage) => Promise<void>;
 
 export interface DiscordConnection {
   ready: Promise<void>;
@@ -33,6 +34,7 @@ export function connectDiscord(
   token: string,
   onMessage: DiscordMessageHandler,
 ): DiscordConnection {
+  const rest = new DiscordRestClient(token);
   let readyResolve = () => {};
   let readyReject = (_err: unknown) => {};
   const ready = new Promise<void>((resolve, reject) => {
@@ -56,14 +58,7 @@ export function connectDiscord(
   const api = async (
     path: string,
     init: RequestInit = {},
-  ): Promise<Response> => {
-    const headers = new Headers(init.headers || {});
-    headers.set("Authorization", `Bot ${token}`);
-    return fetch(`${API_BASE}${path}`, {
-      ...init,
-      headers,
-    });
-  };
+  ): Promise<Response> => rest.request(path, init);
 
   const sendGateway = (payload: Record<string, unknown>) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -278,6 +273,7 @@ async function handleIncomingMessage(
   if (!cleaned) return;
 
   const conversationId = discordConversationId(channelId);
+  const progress = createDiscordProgress(api, channelId, String(message?.id || ""));
   log.info(
     {
       channelId,
@@ -289,14 +285,13 @@ async function handleIncomingMessage(
     "Incoming Discord message",
   );
 
-  const typingInterval = setInterval(() => {
-    void api(`/channels/${channelId}/typing`, { method: "POST" }).catch(() => {});
-  }, TYPING_INTERVAL_MS);
-
   try {
-    await onMessage(conversationId, cleaned);
-  } finally {
-    clearInterval(typingInterval);
+    await progress.start();
+    await onMessage({ conversationId, text: cleaned, progress });
+  } catch (err) {
+    await progress.fail("Hit a problem.");
+    await progress.dispose();
+    throw err;
   }
 }
 
@@ -317,7 +312,7 @@ async function postDiscordMessage(
   channelId: string,
   text: string | undefined,
   attachmentPaths: string[],
-): Promise<void> {
+): Promise<{ id: string }> {
   const payload = {
     content: text,
     allowed_mentions: { parse: [] as string[] },
@@ -355,4 +350,90 @@ async function postDiscordMessage(
     const body = await response.text();
     throw new Error(`Discord send failed (${response.status}): ${body}`);
   }
+
+  const responseBody = await response.json() as { id?: string };
+  return { id: typeof responseBody.id === "string" ? responseBody.id : "" };
+}
+
+function createDiscordProgress(
+  api: (path: string, init?: RequestInit) => Promise<Response>,
+  channelId: string,
+  sourceMessageId: string,
+): ProgressController {
+  let typingTimer: ReturnType<typeof setInterval> | null = null;
+
+  const typingPulse = async () => {
+    const response = await api(`/channels/${channelId}/typing`, { method: "POST" });
+    if (!response.ok) {
+      throw new Error(`Discord typing failed (${response.status})`);
+    }
+  };
+
+  const transport: ProgressTransport = {
+    addReaction: async (emoji: string) => {
+      if (!sourceMessageId) return;
+      const response = await api(
+        `/channels/${channelId}/messages/${sourceMessageId}/reactions/${encodeURIComponent(emoji)}/@me`,
+        { method: "PUT" },
+      );
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Discord reaction failed (${response.status}): ${body}`);
+      }
+    },
+    removeReaction: async (emoji: string) => {
+      if (!sourceMessageId) return;
+      const response = await api(
+        `/channels/${channelId}/messages/${sourceMessageId}/reactions/${encodeURIComponent(emoji)}/@me`,
+        { method: "DELETE" },
+      );
+      if (!response.ok && response.status !== 404) {
+        const body = await response.text();
+        throw new Error(`Discord reaction removal failed (${response.status}): ${body}`);
+      }
+    },
+    sendStatusMessage: async (text: string) => {
+      const sent = await postDiscordMessage(api, channelId, text, []);
+      return sent.id;
+    },
+    editMessage: async (messageId: string, text: string) => {
+      const response = await api(`/channels/${channelId}/messages/${messageId}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          content: text,
+          allowed_mentions: { parse: [] as string[] },
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Discord edit failed (${response.status}): ${body}`);
+      }
+    },
+    deleteMessage: async (messageId: string) => {
+      const response = await api(`/channels/${channelId}/messages/${messageId}`, {
+        method: "DELETE",
+      });
+      if (!response.ok && response.status !== 404) {
+        const body = await response.text();
+        throw new Error(`Discord delete failed (${response.status}): ${body}`);
+      }
+    },
+    beginTyping: async () => {
+      if (typingTimer) return;
+      await typingPulse();
+      typingTimer = setInterval(() => {
+        void typingPulse().catch(() => {});
+      }, TYPING_INTERVAL_MS);
+    },
+    endTyping: async () => {
+      if (!typingTimer) return;
+      clearInterval(typingTimer);
+      typingTimer = null;
+    },
+  };
+
+  return new ProgressController(transport);
 }

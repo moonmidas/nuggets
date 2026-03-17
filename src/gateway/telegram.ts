@@ -7,11 +7,12 @@ import {
   splitMessage,
   type OutboundMessage,
 } from "./messages.js";
+import type { IncomingMessage } from "./progress.js";
 
 const log = pino({ name: "telegram" });
 const TG_MAX_LENGTH = 4000;
 
-export type TelegramMessageHandler = (chatId: string, text: string) => Promise<void>;
+export type TelegramMessageHandler = (message: IncomingMessage) => Promise<void>;
 
 export interface TelegramConnection {
   bot: Bot;
@@ -44,16 +45,7 @@ export function connectTelegram(
       return;
     }
 
-    // Show typing while Pi processes
-    const typingInterval = setInterval(() => {
-      ctx.api.sendChatAction(ctx.chat!.id, "typing").catch(() => {});
-    }, 4000);
-
-    try {
-      await onMessage(telegramConversationId(chatId), text);
-    } finally {
-      clearInterval(typingInterval);
-    }
+    await onMessage({ conversationId: telegramConversationId(chatId), text });
   });
 
   bot.catch((err) => {

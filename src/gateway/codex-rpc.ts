@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import pino from "pino";
-import type { AgentSession, PromptResult, RpcEvent } from "./agent-session.js";
+import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
 
 const log = pino({ name: "codex-rpc" });
 
@@ -53,12 +53,13 @@ export class CodexRpc implements AgentSession {
 
   async promptAndWait(
     message: string,
-    _images?: string[],
-    idleTimeout = 300_000,
+    options: PromptOptions = {},
   ): Promise<PromptResult> {
     if (!this.alive) {
       throw new Error("Codex session stopped");
     }
+
+    const idleTimeout = options.idleTimeout ?? 300_000;
 
     if (existsSync(this.outputPath)) {
       unlinkSync(this.outputPath);
@@ -105,11 +106,14 @@ export class CodexRpc implements AgentSession {
 
         const parsed = this.parseJsonLine(line);
         if (!parsed) {
-          events.push({ type: "log", stream, message: line });
+          const logEvent = { type: "log", stream, message: line };
+          events.push(logEvent);
+          void options.onEvent?.(logEvent);
           return;
         }
 
         events.push(parsed);
+        void options.onEvent?.(parsed);
 
         if (parsed.type === "thread.started" && typeof parsed.thread_id === "string") {
           this.threadId = parsed.thread_id;

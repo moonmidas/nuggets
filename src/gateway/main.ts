@@ -24,6 +24,7 @@ import { EventQueue } from "./event-queue.js";
 import { CronScheduler } from "./cron.js";
 import { HeartbeatManager } from "./heartbeat.js";
 import type { SendFn } from "./messages.js";
+import type { IncomingMessage } from "./progress.js";
 
 const log = pino({ name: "gateway" });
 
@@ -58,10 +59,10 @@ async function main() {
   if (ALLOWLIST.size > 0) {
     log.info({ count: ALLOWLIST.size }, "WhatsApp allowlist configured");
     try {
-      const conn = await connectWhatsApp(async (jid, text) => {
-        cron.setDefaultJid(jid);
-        heartbeat.register(jid);
-        await router(jid, text);
+      const conn = await connectWhatsApp(async (message: IncomingMessage) => {
+        cron.setDefaultJid(message.conversationId);
+        heartbeat.register(message.conversationId);
+        await router(message);
       });
       senders.set("whatsapp:", conn.sendMessage);
 
@@ -92,10 +93,10 @@ async function main() {
     );
 
     // Wrap router for Telegram: agent response goes through Telegram sendMessage
-    tgConnection = connectTelegram(TELEGRAM_BOT_TOKEN, async (chatId, text) => {
-      cron.setDefaultJid(chatId);
-      heartbeat.register(chatId);
-      await router(chatId, text);
+    tgConnection = connectTelegram(TELEGRAM_BOT_TOKEN, async (message: IncomingMessage) => {
+      cron.setDefaultJid(message.conversationId);
+      heartbeat.register(message.conversationId);
+      await router(message);
     });
 
     senders.set("telegram:", tgConnection.sendMessage);
@@ -116,10 +117,10 @@ async function main() {
   // --- Discord ---
   if (DISCORD_BOT_TOKEN) {
     log.info("Discord bot token found — starting bot");
-    discordConnection = connectDiscord(DISCORD_BOT_TOKEN, async (conversationId, text) => {
-      cron.setDefaultJid(conversationId);
-      heartbeat.register(conversationId);
-      await router(conversationId, text);
+    discordConnection = connectDiscord(DISCORD_BOT_TOKEN, async (message: IncomingMessage) => {
+      cron.setDefaultJid(message.conversationId);
+      heartbeat.register(message.conversationId);
+      await router(message);
     });
     senders.set("discord:", discordConnection.sendMessage);
     await discordConnection.ready;

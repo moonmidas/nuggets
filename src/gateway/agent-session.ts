@@ -9,13 +9,15 @@ export interface PromptResult {
   text: string;
 }
 
+export interface PromptOptions {
+  images?: string[];
+  idleTimeout?: number;
+  onEvent?: (event: RpcEvent) => void | Promise<void>;
+}
+
 export interface AgentSession {
   readonly alive: boolean;
-  promptAndWait(
-    message: string,
-    images?: string[],
-    idleTimeout?: number,
-  ): Promise<PromptResult>;
+  promptAndWait(message: string, options?: PromptOptions): Promise<PromptResult>;
   stop(): void;
   onExit(listener: (code: number, signal: string) => void): void;
 }
