@@ -31,8 +31,9 @@ Storage is a simple JSON file per nugget at `~/.nuggets/`. Vectors are never ser
 
 A multi-channel message router that connects your AI to Telegram and WhatsApp.
 
-- **Process pool** — one Pi subprocess per user, reused across messages, reaped after 5 min idle
-- **JSONL RPC** — communicates with Pi via stdin/stdout, no sockets or HTTP
+- **Backend abstraction** — switch between Pi, Codex, or a direct local-model backend from `.env`
+- **Session pool** — one agent session per user, reused across messages, reaped after 5 min idle
+- **Multiple runtimes** — Pi uses JSONL RPC, Codex uses `codex exec` / `exec resume`, local models use OpenAI-compatible chat completions
 - **Message queue** — serializes concurrent messages per user to prevent race conditions
 - **Heartbeat** — checks in every 30 min during waking hours. If there's nothing to say, it stays quiet
 - **Cron scheduler** — 5-field cron expressions for recurring messages, reminders, and one-shot timers
@@ -50,18 +51,23 @@ Hooks into the Pi agent lifecycle:
 ### Prerequisites
 
 - Node.js 18+
-- [Pi](https://github.com/mariozechner/pi) — the AI coding agent that powers the assistant. Install globally:
+- One agent backend:
+  - [Pi](https://github.com/mariozechner/pi) if you want Pi support. Install globally:
   ```bash
   npm install -g @mariozechner/pi-coding-agent
   ```
-- An [Anthropic API key](https://console.anthropic.com/) (the Max plan does **not** work — Anthropic blocked third-party OAuth in Jan 2026)
+  - [Codex CLI](https://developers.openai.com/codex/cli) if you want Codex support
+  - A local OpenAI-compatible server if you want direct local models (`ollama` or `mlx_lm.server`)
+- Provider credentials only for the backend that needs them:
+  - An [Anthropic API key](https://console.anthropic.com/) for Pi + Anthropic (the Max plan does **not** work — Anthropic blocked third-party OAuth in Jan 2026)
+  - A ChatGPT Plus or Pro login if you want Pi + Codex OAuth
+  - Codex login if using Codex remotely
 - A Telegram bot token (from [@BotFather](https://t.me/BotFather))
 - Your Telegram chat ID (from [@userinfobot](https://t.me/userinfobot))
 
 ### Quick Start
 
 ```bash
-npm install -g @mariozechner/pi-coding-agent   # install Pi (if not already)
 git clone https://github.com/NeoVertex1/nuggets.git
 cd nuggets
 npm install
@@ -69,22 +75,28 @@ npm run setup
 npm run dev
 ```
 
+If you plan to use Pi, install it first with `npm install -g @mariozechner/pi-coding-agent`.
+
 ### Setup Wizard
 
-`npm run setup` walks you through configuration interactively:
+`npm run setup` now asks which backend you want:
 
 ```
   Nuggets Setup Wizard
   ====================
 
-  ── AI Provider ──────────────────────────────────────
+  ── Agent Backend ───────────────────────────────────
 
-  Note: Anthropic Max plan does NOT work (third-party OAuth
-  was blocked Jan 2026). You need an API key from:
-  https://console.anthropic.com/
+  Choose an agent backend: pi, codex, or local:
+  Backend: codex
 
-  Paste your sk-ant-... key:
-  Anthropic API key: sk-ant-api03-...
+  ── Codex Backend ───────────────────────────────────
+
+  Use Codex remotely or against local Ollama? (remote/ollama):
+  Mode: ollama
+
+  Local Ollama model ID (for example qwen3.5:9b):
+  Model: qwen3.5:9b
 
   ── Telegram ─────────────────────────────────────────
 
@@ -99,17 +111,36 @@ npm run dev
   Your JID (e.g. 1234567890@s.whatsapp.net) — press Enter to skip:
   WhatsApp JID:
 
-  ── Pi Model (optional) ──────────────────────────────
-
-  Model ID (press Enter for Pi's default):
-  Model:
-
-  ✓ .env written successfully.
+  .env written successfully.
 
   Ready! Run `npm run dev` to start.
 ```
 
-The wizard validates inputs (API key format, token format, numeric chat ID), shows masked current values if `.env` already exists, and writes the file atomically.
+The wizard validates common inputs, shows masked current values if `.env` already exists, and writes the file atomically.
+
+If you choose `AGENT_BACKEND=pi`, the wizard now treats Pi auth as a first-class choice:
+- `anthropic-api`
+- `openai-api`
+- `codex-oauth`
+- `other`
+
+For `codex-oauth`, the wizard sets Pi to use the `openai` provider and reminds you to run `pi`, then `/login`, then choose `ChatGPT Plus/Pro (Codex)`.
+
+### Backend Modes
+
+`AGENT_BACKEND=pi`
+- Keeps the original Pi flow, including `.pi/extensions/nuggets.ts` and `.pi/extensions/proactive.ts`
+- The setup wizard supports Pi with Anthropic API keys, OpenAI API keys, or ChatGPT Plus/Pro Codex OAuth
+
+`AGENT_BACKEND=codex`
+- Uses `codex exec` for each turn and `codex exec resume` to keep per-user conversation state
+- Supports remote Codex or local Ollama through `CODEX_USE_OSS=true` and `CODEX_LOCAL_PROVIDER=ollama`
+- Codex is prompted to use `nuggets recall` / `nuggets remember` and can manage schedules through `.gateway/cron/requests.jsonl`
+
+`AGENT_BACKEND=local`
+- Talks directly to an OpenAI-compatible local server
+- Works with Ollama (`http://127.0.0.1:11434/v1`) and common MLX server setups (`http://127.0.0.1:8080/v1`)
+- This mode is conversational-only: no shell tools, file edits, or schedule creation
 
 ### Getting Your Telegram Credentials
 
@@ -126,14 +157,11 @@ You (Telegram/WhatsApp)
 Gateway ── router ── message queue (per user)
   │                      │
   ├── heartbeat          ▼
-  ├── cron          Pi subprocess (JSONL RPC)
+  ├── cron          Agent backend
+  │                 (Pi / Codex / Local)
   │                      │
-  │                 ┌────┴─────┐
-  │              nuggets    schedule
-  │              extension  extension
-  │                 │          │
   │            ~/.nuggets/   .gateway/cron/
-  │           (HRR memory)  (job store)
+  │           (HRR memory)   (job store)
   │                 │
   │            promoteFacts()
   │                 │
@@ -145,9 +173,9 @@ EventQueue ◄── cron fires ── "0 9 * * *"
            ◄── timer ──────── one-shot
 ```
 
-**Message flow**: You send a message → gateway routes it to your Pi process → Pi checks nuggets memory for context → Pi responds → gateway delivers the reply.
+**Message flow**: You send a message → gateway routes it to the configured backend → that backend responds (and may use nuggets memory) → gateway delivers the reply.
 
-**Proactive flow**: Heartbeat timer fires → Pi checks memory for anything worth following up on → if yes, sends you a message. If not, stays silent.
+**Proactive flow**: Heartbeat timer fires → the backend checks whether there's anything worth following up on → if yes, sends you a message. If not, it stays silent.
 
 **Memory promotion**: After enough sessions, facts that keep getting recalled (3+ times) are promoted from holographic memory to `MEMORY.md`, where they become permanent context for every future session.
 
@@ -165,9 +193,12 @@ src/
   gateway/              Messaging gateway
     main.ts             Entry point — wires everything together
     config.ts           Environment config + helpers
+    agent-pool.ts       Backend-aware per-user session pool
+    agent-session.ts    Shared agent session interfaces
     router.ts           Message routing + proactive event handling
     pi-rpc.ts           Pi subprocess communication (JSONL RPC)
-    pi-pool.ts          Per-user process pool with idle eviction
+    codex-rpc.ts        Codex CLI bridge (`exec` / `exec resume`)
+    local-model-rpc.ts  OpenAI-compatible local model bridge
     telegram.ts         Telegram bot (grammY)
     whatsapp.ts         WhatsApp client (Baileys)
     event-queue.ts      Proactive event bus

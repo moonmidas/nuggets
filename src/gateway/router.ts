@@ -1,5 +1,5 @@
 import pino from "pino";
-import { PiPool } from "./pi-pool.js";
+import { AgentPool } from "./agent-pool.js";
 import { EventQueue, type ProactiveEvent } from "./event-queue.js";
 import { HeartbeatManager } from "./heartbeat.js";
 
@@ -23,7 +23,7 @@ function enqueue(jid: string, fn: () => Promise<void>): void {
 
 export function createRouter(
   getSend: () => SendFn,
-  pool: PiPool,
+  pool: AgentPool,
   eventQueue: EventQueue,
   heartbeat: HeartbeatManager,
 ) {
@@ -44,7 +44,7 @@ export function createRouter(
 
 async function handleMessage(
   send: SendFn,
-  pool: PiPool,
+  pool: AgentPool,
   jid: string,
   text: string,
 ): Promise<void> {
@@ -66,7 +66,7 @@ async function handleMessage(
     }
 
     if (!response) {
-      response = "(No response from Pi)";
+      response = "(No response from agent)";
     }
 
     // Split long messages for WhatsApp readability
@@ -90,7 +90,7 @@ async function handleMessage(
 
 async function handleProactiveEvent(
   send: SendFn,
-  pool: PiPool,
+  pool: AgentPool,
   event: ProactiveEvent,
 ): Promise<void> {
   try {
@@ -100,7 +100,7 @@ async function handleProactiveEvent(
     const result = await rpc.promptAndWait(event.prompt);
     let response = result.text.trim();
 
-    // For heartbeats, Pi responds "NOTHING" if there's nothing to say
+    // Heartbeats should return "NOTHING" when there is nothing useful to say
     if (event.type === "heartbeat") {
       if (!response || response.toUpperCase().includes("NOTHING")) {
         log.info({ jid: event.jid }, "Heartbeat — nothing to say");

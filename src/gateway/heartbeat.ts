@@ -22,7 +22,7 @@ interface UserHeartbeat {
 }
 
 /**
- * Per-user heartbeat system that periodically prompts Pi to check in.
+ * Per-user heartbeat system that periodically prompts the active backend to check in.
  * Respects quiet hours and skips recently-active users.
  */
 export class HeartbeatManager {

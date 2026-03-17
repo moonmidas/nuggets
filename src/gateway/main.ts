@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import pino from "pino";
 import {
+  AGENT_BACKEND,
   SESSIONS_DIR,
   AUTH_DIR,
   ALLOWLIST,
@@ -8,7 +9,7 @@ import {
   TELEGRAM_BOT_TOKEN,
   TELEGRAM_ALLOWLIST,
 } from "./config.js";
-import { PiPool } from "./pi-pool.js";
+import { AgentPool } from "./agent-pool.js";
 import { connectWhatsApp } from "./whatsapp.js";
 import { connectTelegram, type TelegramConnection } from "./telegram.js";
 import { createRouter, type SendFn } from "./router.js";
@@ -19,7 +20,7 @@ import { HeartbeatManager } from "./heartbeat.js";
 const log = pino({ name: "gateway" });
 
 async function main() {
-  log.info("Starting Gateway for Pi + Nuggets");
+  log.info({ backend: AGENT_BACKEND }, "Starting Gateway for Nuggets");
 
   // Ensure runtime dirs exist
   mkdirSync(SESSIONS_DIR, { recursive: true });
@@ -30,7 +31,7 @@ async function main() {
   const eventQueue = new EventQueue();
   const heartbeat = new HeartbeatManager(eventQueue);
   const cron = new CronScheduler(eventQueue);
-  const pool = new PiPool();
+  const pool = new AgentPool();
 
   // Unified send function — routes to correct channel based on ID format
   // WhatsApp JIDs contain "@", Telegram chat IDs are numeric
@@ -93,7 +94,7 @@ async function main() {
       "Telegram bot token found — starting bot",
     );
 
-    // Wrap router for Telegram: Pi response goes through Telegram sendMessage
+    // Wrap router for Telegram: agent response goes through Telegram sendMessage
     tgConnection = connectTelegram(TELEGRAM_BOT_TOKEN, async (chatId, text) => {
       // Register sender for this chat
       senders.set(chatId, tgConnection!.sendMessage);

@@ -1,32 +1,30 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import pino from "pino";
+import type { AgentSession, PromptResult, RpcEvent } from "./agent-session.js";
 
 const log = pino({ name: "pi-rpc" });
-
-export interface RpcEvent {
-  id?: number;
-  type: string;
-  [key: string]: unknown;
-}
-
-export interface PromptResult {
-  events: RpcEvent[];
-  text: string;
-}
 
 /**
  * Wraps a `pi --mode rpc` subprocess.
  * Communicates via JSONL on stdin/stdout.
  */
-export class PiRpc extends EventEmitter {
+export class PiRpc extends EventEmitter implements AgentSession {
   private proc: ChildProcess | null = null;
   private buffer = "";
   private nextId = 1;
+  private resolvedProvider: string;
   private pending = new Map<number, {
     resolve: (result: PromptResult) => void;
     reject: (err: Error) => void;
     events: RpcEvent[];
+    textBlocks: Map<number, string>;
+    completedAssistantText: string;
+    assistantStopReason: string;
+    assistantErrorMessage: string;
     timer?: ReturnType<typeof setTimeout>;
     resetTimer?: () => ReturnType<typeof setTimeout>;
   }>();
@@ -38,11 +36,20 @@ export class PiRpc extends EventEmitter {
     private model?: string,
   ) {
     super();
+    this.resolvedProvider = this.resolveProvider();
   }
 
   start(): void {
-    const args = ["--mode", "rpc", "--session-dir", this.sessionDir, "--continue"];
-    if (this.provider) args.push("--provider", this.provider);
+    const authIssue = this.getMissingAuthHint();
+    if (authIssue) {
+      log.warn({ provider: this.resolvedProvider, hint: authIssue }, "Pi auth appears to be missing");
+    }
+
+    const args = ["--mode", "rpc", "--session-dir", this.sessionDir];
+    if (this.shouldContinueSession()) {
+      args.push("--continue");
+    }
+    if (this.resolvedProvider) args.push("--provider", this.resolvedProvider);
     if (this.model) args.push("--model", this.model);
     args.push("--append-system-prompt", [
       "You are running as a Telegram bot. The user is chatting with you through Telegrammessages.",
@@ -60,6 +67,13 @@ export class PiRpc extends EventEmitter {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env },
     });
+
+    if (this.provider !== this.resolvedProvider) {
+      log.info(
+        { requestedProvider: this.provider, resolvedProvider: this.resolvedProvider },
+        "Pi provider remapped from stored auth",
+      );
+    }
 
     this.proc.stdout!.on("data", (chunk: Buffer) => this.onData(chunk));
     this.proc.stderr!.on("data", (chunk: Buffer) => {
@@ -84,6 +98,10 @@ export class PiRpc extends EventEmitter {
     return this.proc !== null && this.proc.exitCode === null;
   }
 
+  onExit(listener: (code: number, signal: string) => void): void {
+    this.on("exit", listener);
+  }
+
   async promptAndWait(
     message: string,
     images?: string[],
@@ -102,7 +120,17 @@ export class PiRpc extends EventEmitter {
       }, idleTimeout);
 
       const timer = startTimer();
-      this.pending.set(id, { resolve, reject, events: [], timer, resetTimer: startTimer });
+      this.pending.set(id, {
+        resolve,
+        reject,
+        events: [],
+        textBlocks: new Map<number, string>(),
+        completedAssistantText: "",
+        assistantStopReason: "",
+        assistantErrorMessage: "",
+        timer,
+        resetTimer: startTimer,
+      });
       this.send(req);
     });
   }
@@ -175,6 +203,26 @@ export class PiRpc extends EventEmitter {
         pending.timer = pending.resetTimer();
       }
 
+      if (event.type === "message_update") {
+        this.captureAssistantTextDelta(event, pending.textBlocks);
+      }
+
+      if (event.type === "message_end" || event.type === "turn_end") {
+        const extracted = this.extractAssistantTextFromEventMessage(event);
+        if (extracted) {
+          pending.completedAssistantText = extracted;
+        }
+        const message = event.message as Record<string, unknown> | undefined;
+        if (message?.role === "assistant") {
+          if (typeof message.stopReason === "string") {
+            pending.assistantStopReason = message.stopReason;
+          }
+          if (typeof message.errorMessage === "string") {
+            pending.assistantErrorMessage = message.errorMessage;
+          }
+        }
+      }
+
       // "response" with success:false = immediate error
       if (event.type === "response" && event.success === false) {
         const errText = typeof event.error === "string" ? event.error : "Unknown Pi error";
@@ -189,7 +237,14 @@ export class PiRpc extends EventEmitter {
 
       // agent_end = response complete — extract final text from messages
       if (event.type === "agent_end") {
-        const text = this.extractTextFromAgentEnd(event);
+        let text = (
+          this.extractTextFromAgentEnd(event) ||
+          pending.completedAssistantText ||
+          this.extractTextFromDeltas(pending.textBlocks)
+        );
+        if (!text && pending.assistantStopReason === "error") {
+          text = this.buildAssistantErrorMessage(pending.assistantErrorMessage);
+        }
         if (pending.timer) clearTimeout(pending.timer);
         this.pending.delete(pendingKey!);
         log.info({ id: pendingKey, textLen: text.length }, "Pi prompt complete");
@@ -210,16 +265,212 @@ export class PiRpc extends EventEmitter {
 
     const parts: string[] = [];
     for (const msg of messages) {
-      if (msg.role !== "assistant") continue;
-      if (!Array.isArray(msg.content)) continue;
-      for (const block of msg.content) {
-        if (block.type === "text" && typeof block.text === "string") {
-          parts.push(block.text);
-        }
+      const text = this.extractTextFromMessage(msg);
+      if (text) parts.push(text);
+    }
+
+    return parts.join("\n").trim();
+  }
+
+  private extractAssistantTextFromEventMessage(event: RpcEvent): string {
+    const message = event.message as Record<string, unknown> | undefined;
+    return this.extractTextFromMessage(message);
+  }
+
+  private extractTextFromMessage(message: unknown): string {
+    if (!message || typeof message !== "object") return "";
+
+    const msg = message as Record<string, unknown>;
+    if (msg.role !== "assistant") return "";
+
+    const content = msg.content;
+    if (!Array.isArray(content)) return "";
+
+    const parts: string[] = [];
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const typedBlock = block as Record<string, unknown>;
+      if (typedBlock.type !== "text") continue;
+
+      if (typeof typedBlock.text === "string") {
+        parts.push(typedBlock.text);
+        continue;
+      }
+
+      if (typeof typedBlock.content === "string") {
+        parts.push(typedBlock.content);
       }
     }
 
     return parts.join("\n").trim();
+  }
+
+  private captureAssistantTextDelta(event: RpcEvent, textBlocks: Map<number, string>): void {
+    const assistantMessageEvent = event.assistantMessageEvent as Record<string, unknown> | undefined;
+    if (!assistantMessageEvent) return;
+
+    const contentIndex = typeof assistantMessageEvent.contentIndex === "number"
+      ? assistantMessageEvent.contentIndex
+      : 0;
+
+    if (
+      assistantMessageEvent.type === "text_delta" &&
+      typeof assistantMessageEvent.delta === "string"
+    ) {
+      const current = textBlocks.get(contentIndex) || "";
+      textBlocks.set(contentIndex, current + assistantMessageEvent.delta);
+      return;
+    }
+
+    if (
+      assistantMessageEvent.type === "text_end" &&
+      typeof assistantMessageEvent.content === "string"
+    ) {
+      textBlocks.set(contentIndex, assistantMessageEvent.content);
+    }
+  }
+
+  private extractTextFromDeltas(textBlocks: Map<number, string>): string {
+    return [...textBlocks.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, text]) => text)
+      .join("\n")
+      .trim();
+  }
+
+  private buildAssistantErrorMessage(errorMessage: string): string {
+    if (errorMessage.trim()) {
+      return `Pi error: ${errorMessage.trim()}`;
+    }
+
+    const authHint = this.getMissingAuthHint();
+    if (authHint) {
+      return authHint;
+    }
+
+    return "Pi hit an internal error. Check your Pi login or provider configuration."
+  }
+
+  private getMissingAuthHint(): string {
+    if (this.resolvedProvider === "openai-codex") {
+      const auth = this.readPiAuth();
+      const codexCred = auth["openai-codex"];
+      if (codexCred && typeof codexCred === "object") return "";
+      return "Pi is configured for Codex OAuth, but no `openai-codex` login was found. Run `pi`, then `/login`, then choose `ChatGPT Plus/Pro (Codex)`."
+    }
+
+    if (this.resolvedProvider === "openai") {
+      if (process.env.OPENAI_API_KEY?.trim()) return "";
+      const auth = this.readPiAuth();
+      const openaiCred = auth.openai;
+      if (openaiCred && typeof openaiCred === "object") return "";
+      return "Pi is configured for OpenAI, but no OpenAI API key or Codex OAuth login was found. Run `pi`, then `/login`, then choose `ChatGPT Plus/Pro (Codex)`."
+    }
+
+    if (this.resolvedProvider === "anthropic") {
+      if (process.env.ANTHROPIC_API_KEY?.trim()) return "";
+      const auth = this.readPiAuth();
+      const anthropicCred = auth.anthropic;
+      if (anthropicCred && typeof anthropicCred === "object") return "";
+      return "Pi is configured for Anthropic, but no Anthropic API key or OAuth login was found."
+    }
+
+    return "";
+  }
+
+  private readPiAuth(): Record<string, unknown> {
+    try {
+      const authPath = join(homedir(), ".pi", "agent", "auth.json");
+      if (!existsSync(authPath)) return {};
+      const parsed = JSON.parse(readFileSync(authPath, "utf-8"));
+      return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private resolveProvider(): string {
+    if (this.provider !== "openai") return this.provider || "";
+
+    const auth = this.readPiAuth();
+    const hasOpenAiApiKey = !!process.env.OPENAI_API_KEY?.trim();
+    const hasOpenAiAuth = !!auth.openai && typeof auth.openai === "object";
+    const hasCodexAuth = !!auth["openai-codex"] && typeof auth["openai-codex"] === "object";
+
+    if (!hasOpenAiApiKey && !hasOpenAiAuth && hasCodexAuth) {
+      return "openai-codex";
+    }
+
+    return this.provider;
+  }
+
+  private shouldContinueSession(): boolean {
+    const latestSession = this.getLatestSessionFile();
+    if (!latestSession) return false;
+
+    const lastModelChange = this.readLastModelChange(latestSession);
+    if (!lastModelChange) return true;
+
+    const sameProvider = !this.resolvedProvider || lastModelChange.provider === this.resolvedProvider;
+    const sameModel = !this.model || !lastModelChange.modelId || lastModelChange.modelId === this.model;
+
+    if (!sameProvider || !sameModel) {
+      log.info(
+        {
+          sessionFile: latestSession,
+          requestedProvider: this.resolvedProvider,
+          requestedModel: this.model,
+          sessionProvider: lastModelChange.provider,
+          sessionModel: lastModelChange.modelId,
+        },
+        "Skipping Pi session resume because saved model/provider does not match",
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  private getLatestSessionFile(): string {
+    try {
+      if (!existsSync(this.sessionDir)) return "";
+      const files = readdirSync(this.sessionDir)
+        .filter((file) => file.endsWith(".jsonl"))
+        .sort();
+      const last = files[files.length - 1];
+      return last ? join(this.sessionDir, last) : "";
+    } catch {
+      return "";
+    }
+  }
+
+  private readLastModelChange(sessionFile: string): { provider: string; modelId: string } | null {
+    try {
+      const lines = readFileSync(sessionFile, "utf-8")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+
+      let result: { provider: string; modelId: string } | null = null;
+      for (const line of lines) {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+
+        if (parsed.type !== "model_change") continue;
+        result = {
+          provider: typeof parsed.provider === "string" ? parsed.provider : "",
+          modelId: typeof parsed.modelId === "string" ? parsed.modelId : "",
+        };
+      }
+
+      return result;
+    } catch {
+      return null;
+    }
   }
 
   private rejectAll(err: Error): void {

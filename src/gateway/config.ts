@@ -25,8 +25,46 @@ export const TELEGRAM_ALLOWLIST: Set<string> = new Set(
     .filter(Boolean),
 );
 
-export const PI_PROVIDER = process.env.PI_PROVIDER || "anthropic";
-export const PI_MODEL = process.env.PI_MODEL || "";
+function boolFromEnv(name: string, fallback = false): boolean {
+  const value = (process.env[name] || "").trim().toLowerCase();
+  if (!value) return fallback;
+  return value === "1" || value === "true" || value === "yes" || value === "on";
+}
+
+function defaultLocalModelBaseUrl(provider: string): string {
+  if (provider === "ollama") return "http://127.0.0.1:11434/v1";
+  if (provider === "mlx") return "http://127.0.0.1:8080/v1";
+  return "";
+}
+
+function normalizeBaseUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (trimmed.endsWith("/chat/completions")) {
+    return trimmed.slice(0, -"/chat/completions".length);
+  }
+  return trimmed;
+}
+
+export const AGENT_BACKEND = (process.env.AGENT_BACKEND || "pi").trim().toLowerCase();
+export const AGENT_PROVIDER = process.env.AGENT_PROVIDER || process.env.PI_PROVIDER || "anthropic";
+export const AGENT_MODEL = process.env.AGENT_MODEL || process.env.PI_MODEL || "";
+
+export const PI_PROVIDER = AGENT_PROVIDER;
+export const PI_MODEL = AGENT_MODEL;
+export const CODEX_USE_OSS = boolFromEnv("CODEX_USE_OSS");
+export const CODEX_LOCAL_PROVIDER = (process.env.CODEX_LOCAL_PROVIDER || "").trim().toLowerCase();
+export const CODEX_FULL_AUTO = boolFromEnv("CODEX_FULL_AUTO", true);
+export const LOCAL_MODEL_PROVIDER = (
+  process.env.LOCAL_MODEL_PROVIDER ||
+  (AGENT_BACKEND === "local" ? "ollama" : "")
+).trim().toLowerCase();
+export const LOCAL_MODEL_API_KEY = process.env.LOCAL_MODEL_API_KEY || "";
+const localModelBase = normalizeBaseUrl(
+  process.env.LOCAL_MODEL_BASE_URL || defaultLocalModelBaseUrl(LOCAL_MODEL_PROVIDER),
+);
+export const LOCAL_MODEL_BASE_URL = localModelBase
+  ? `${localModelBase}/chat/completions`
+  : "";
 export const PI_IDLE_TIMEOUT_MS = Number(process.env.PI_IDLE_TIMEOUT_MS) || 300_000;
 export const MAX_PI_PROCESSES = Number(process.env.MAX_PI_PROCESSES) || 5;
 
