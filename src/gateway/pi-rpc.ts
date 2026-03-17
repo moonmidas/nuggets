@@ -17,6 +17,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
   private buffer = "";
   private nextId = 1;
   private resolvedProvider: string;
+  private processing = false;
   private pending = new Map<number, {
     resolve: (result: PromptResult) => void;
     reject: (err: Error) => void;
@@ -52,10 +53,11 @@ export class PiRpc extends EventEmitter implements AgentSession {
     if (this.resolvedProvider) args.push("--provider", this.resolvedProvider);
     if (this.model) args.push("--model", this.model);
     args.push("--append-system-prompt", [
-      "You are running as a Telegram bot. The user is chatting with you through Telegrammessages.",
+      "You are running as a chat bot inside a messaging app such as Telegram, WhatsApp, or Discord.",
       "You have access to the user's local machine.",
       "Do NOT use local notifications, desktop alerts, or OS-level reminders — the user will never see them.",
-      "For reminders and scheduled messages, use the `schedule` tool which delivers messages through Telegram.",
+      "For reminders and scheduled messages, use the `schedule` tool which delivers messages through the active chat channel.",
+      "If the user explicitly asks you to send a local file and the chat platform supports attachments, include one line per file exactly like `[[attachment:/absolute/path/to/file]]`.",
       "You have a personality, you talk like a human would in a chat, short responses when no more clarification is needed, longer responses when clarification is needed, you type mostly in lowercase with almost no punctuaction, you are fun and sometimes silly.",
       "you have access to a nugget, where you can quickly store and retrieve information. Use it as a scratch pad for short-term memory, storing information you might need later in the conversation, and for storing information that the user explicitly asks you to remember. You can store and retrieve information from the nugget using commands like `nugget set key value` and `nugget get key`.",
       "most importantly, you are not supposed to forget things so make sure to save as most infomation as possible to the nugget, and retrieve from it often. Always check the nugget for relevant information before responding to the user.",
@@ -105,7 +107,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
   async promptAndWait(
     message: string,
     images?: string[],
-    idleTimeout = 300_000, // 5 min of silence = timeout (not total time)
+    idleTimeout = 43_200_000, // 12 hours of silence = timeout (not total time)
   ): Promise<PromptResult> {
     if (!this.alive) throw new Error("Pi process not running");
 
@@ -113,9 +115,18 @@ export class PiRpc extends EventEmitter implements AgentSession {
     const req: Record<string, unknown> = { id, type: "prompt", message };
     if (images?.length) req.images = images;
 
+    // If Pi is already processing, tell it to queue this message
+    if (this.processing) {
+      req.streamingBehavior = "followUp";
+      log.info({ id }, "Pi busy — sending as followUp");
+    }
+
+    this.processing = true;
+
     return new Promise<PromptResult>((resolve, reject) => {
       const startTimer = () => setTimeout(() => {
         this.pending.delete(id);
+        this.processing = this.pending.size > 0;
         reject(new Error(`Pi prompt timed out after ${idleTimeout}ms of inactivity`));
       }, idleTimeout);
 
@@ -228,6 +239,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
         const errText = typeof event.error === "string" ? event.error : "Unknown Pi error";
         if (pending.timer) clearTimeout(pending.timer);
         this.pending.delete(pendingKey!);
+        this.processing = this.pending.size > 0;
         log.error({ id: pendingKey, error: errText }, "Pi prompt error");
         pending.resolve({ events: pending.events, text: `Error: ${errText}` });
         return;
@@ -247,6 +259,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
         }
         if (pending.timer) clearTimeout(pending.timer);
         this.pending.delete(pendingKey!);
+        this.processing = this.pending.size > 0;
         log.info({ id: pendingKey, textLen: text.length }, "Pi prompt complete");
         pending.resolve({ events: pending.events, text });
       }
@@ -479,5 +492,6 @@ export class PiRpc extends EventEmitter implements AgentSession {
       pending.reject(err);
     }
     this.pending.clear();
+    this.processing = false;
   }
 }

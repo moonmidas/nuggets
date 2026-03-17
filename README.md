@@ -8,7 +8,7 @@ LLM agents forget everything between sessions. RAG systems fix this but need vec
 
 - **Holographic memory** — facts are stored as superposed complex-valued vectors using Holographic Reduced Representations (HRR). Recall is algebraic, sub-millisecond, and runs locally with zero external dependencies.
 - **Self-improving** — when a fact is recalled 3+ times across sessions, it gets promoted to permanent context. The agent gets faster and cheaper over time.
-- **Proactive** — the assistant doesn't just respond. It checks in periodically, runs scheduled tasks, and sends reminders — all through the same Telegram or WhatsApp chat.
+- **Proactive** — the assistant doesn't just respond. It checks in periodically, runs scheduled tasks, and sends reminders — all through the same Telegram, WhatsApp, or Discord chat.
 
 Think of it as an AI that lives in your pocket, remembers what matters, and reaches out when it has something useful to say.
 
@@ -29,12 +29,13 @@ Storage is a simple JSON file per nugget at `~/.nuggets/`. Vectors are never ser
 
 ### Messaging Gateway (`src/gateway/`)
 
-A multi-channel message router that connects your AI to Telegram and WhatsApp.
+A multi-channel message router that connects your AI to Telegram, WhatsApp, and Discord.
 
 - **Backend abstraction** — switch between Pi, Codex, or a direct local-model backend from `.env`
 - **Session pool** — one agent session per user, reused across messages, reaped after 5 min idle
 - **Multiple runtimes** — Pi uses JSONL RPC, Codex uses `codex exec` / `exec resume`, local models use OpenAI-compatible chat completions
 - **Message queue** — serializes concurrent messages per user to prevent race conditions
+- **Strict channel routing** — messages are routed by explicit platform-scoped conversation IDs, so unallowlisted messages never hit the agent by accident
 - **Heartbeat** — checks in every 30 min during waking hours. If there's nothing to say, it stays quiet
 - **Cron scheduler** — 5-field cron expressions for recurring messages, reminders, and one-shot timers
 - **Quiet hours** — no proactive messages between 10 PM and 8 AM (configurable)
@@ -51,6 +52,7 @@ Hooks into the Pi agent lifecycle:
 ### Prerequisites
 
 - Node.js 18+
+- Node.js 22+ if you want zero-dependency Discord support
 - One agent backend:
   - [Pi](https://github.com/mariozechner/pi) if you want Pi support. Install globally:
   ```bash
@@ -64,6 +66,7 @@ Hooks into the Pi agent lifecycle:
   - Codex login if using Codex remotely
 - A Telegram bot token (from [@BotFather](https://t.me/BotFather))
 - Your Telegram chat ID (from [@userinfobot](https://t.me/userinfobot))
+- A Discord bot token and your Discord user ID if you want Discord support
 
 ### Quick Start
 
@@ -98,7 +101,7 @@ If you plan to use Pi, install it first with `npm install -g @mariozechner/pi-co
   Local Ollama model ID (for example qwen3.5:9b):
   Model: qwen3.5:9b
 
-  ── Telegram ─────────────────────────────────────────
+  ── Telegram (optional) ──────────────────────────────
 
   Create a bot via @BotFather on Telegram, paste the token:
   Bot token: 123456789:AAF...
@@ -110,6 +113,14 @@ If you plan to use Pi, install it first with `npm install -g @mariozechner/pi-co
 
   Your JID (e.g. 1234567890@s.whatsapp.net) — press Enter to skip:
   WhatsApp JID:
+
+  ── Discord (optional) ───────────────────────────────
+
+  Create a Discord bot in the Developer Portal, paste the token, or press Enter to skip:
+  Bot token:
+
+  Comma-separated Discord user IDs that are allowed to talk to the bot:
+  Allowed user IDs:
 
   .env written successfully.
 
@@ -148,10 +159,18 @@ For `codex-oauth`, the wizard sets Pi to use the `openai` provider and reminds y
 2. **Chat ID** — search for [@userinfobot](https://t.me/userinfobot), send `/start`. It replies with your numeric chat ID.
 3. Run `npm run setup`, paste both values, and you're done.
 
+### Getting Your Discord Credentials
+
+1. Create an application and bot in the [Discord Developer Portal](https://discord.com/developers/applications)
+2. Enable the **Message Content Intent** for that bot
+3. Copy the bot token into `DISCORD_BOT_TOKEN`
+4. Turn on Developer Mode in Discord and copy your user ID into `DISCORD_ALLOWED_USER_IDS`
+5. If you want the bot to answer in servers, invite it with permission to view channels, read history, send messages, attach files, and send messages in threads
+
 ## How It Works
 
 ```
-You (Telegram/WhatsApp)
+You (Telegram/WhatsApp/Discord)
   │
   ▼
 Gateway ── router ── message queue (per user)
@@ -174,6 +193,13 @@ EventQueue ◄── cron fires ── "0 9 * * *"
 ```
 
 **Message flow**: You send a message → gateway routes it to the configured backend → that backend responds (and may use nuggets memory) → gateway delivers the reply.
+
+Discord in the current lightweight implementation supports:
+- DMs
+- Mentioned guild channels
+- Mentioned threads
+- Text replies and requested file attachments
+- No slash commands or voice yet
 
 **Proactive flow**: Heartbeat timer fires → the backend checks whether there's anything worth following up on → if yes, sends you a message. If not, it stays silent.
 
@@ -200,6 +226,7 @@ src/
     codex-rpc.ts        Codex CLI bridge (`exec` / `exec resume`)
     local-model-rpc.ts  OpenAI-compatible local model bridge
     telegram.ts         Telegram bot (grammY)
+    discord.ts          Discord bot (native WebSocket + REST, zero new deps)
     whatsapp.ts         WhatsApp client (Baileys)
     event-queue.ts      Proactive event bus
     cron.ts             5-field cron scheduler + request file watcher

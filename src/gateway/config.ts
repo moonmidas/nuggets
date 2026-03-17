@@ -25,6 +25,16 @@ export const TELEGRAM_ALLOWLIST: Set<string> = new Set(
     .filter(Boolean),
 );
 
+// Discord config
+export const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN || "";
+export const DISCORD_ALLOWED_USER_IDS: Set<string> = new Set(
+  (process.env.DISCORD_ALLOWED_USER_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+export const DISCORD_REQUIRE_MENTION = boolFromEnv("DISCORD_REQUIRE_MENTION", true);
+
 function boolFromEnv(name: string, fallback = false): boolean {
   const value = (process.env[name] || "").trim().toLowerCase();
   if (!value) return fallback;
@@ -79,8 +89,17 @@ export function jidHash(jid: string): string {
   return createHash("sha256").update(jid).digest("hex").slice(0, 16);
 }
 
-export function isAllowed(id: string): boolean {
-  // Check both WhatsApp and Telegram allowlists
-  if (ALLOWLIST.size === 0 && TELEGRAM_ALLOWLIST.size === 0) return true;
-  return ALLOWLIST.has(id) || TELEGRAM_ALLOWLIST.has(id);
+export function isAllowedWhatsAppJid(jid: string): boolean {
+  if (ALLOWLIST.size === 0) return true;
+  return ALLOWLIST.has(jid);
+}
+
+export function isAllowedTelegramChat(chatId: string): boolean {
+  if (TELEGRAM_ALLOWLIST.size === 0) return true;
+  return TELEGRAM_ALLOWLIST.has(chatId);
+}
+
+export function isAllowedDiscordUser(userId: string): boolean {
+  if (DISCORD_ALLOWED_USER_IDS.size === 0) return false;
+  return DISCORD_ALLOWED_USER_IDS.has(userId);
 }

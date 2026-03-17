@@ -45,6 +45,19 @@ function validateChatId(v: string): string | null {
   return null
 }
 
+function validateDiscordUserIds(v: string): string | null {
+  const ids = v
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+
+  if (ids.length === 0) return "Enter at least one Discord user ID"
+  if (ids.some((id) => !/^\d+$/.test(id))) {
+    return "Discord user IDs must be numeric, comma-separated values"
+  }
+  return null
+}
+
 function validateUrl(v: string): string | null {
   try {
     new URL(v)
@@ -319,23 +332,28 @@ async function main() {
     console.log()
   }
 
-  console.log("  ── Telegram ─────────────────────────────────────────")
+  console.log("  ── Telegram (optional) ──────────────────────────────")
   console.log()
   const botToken = await ask(
     "Bot token",
-    "Create a bot via @BotFather on Telegram, paste the token:",
+    "Create a bot via @BotFather on Telegram, paste the token, or press Enter to skip:",
     "TELEGRAM_BOT_TOKEN",
-    { required: true, validate: validateBotToken },
+    { validate: validateBotToken },
   )
   console.log()
 
-  const chatId = await ask(
-    "Chat ID",
-    "Send /start to @userinfobot on Telegram to get your chat ID:",
-    "TELEGRAM_ALLOWLIST",
-    { required: true, validate: validateChatId },
-  )
-  console.log()
+  let chatId = existing["TELEGRAM_ALLOWLIST"] || ""
+  if (botToken) {
+    chatId = await ask(
+      "Chat ID",
+      "Send /start to @userinfobot on Telegram to get your chat ID:",
+      "TELEGRAM_ALLOWLIST",
+      { required: true, validate: validateChatId },
+    )
+    console.log()
+  } else {
+    chatId = ""
+  }
 
   console.log("  ── WhatsApp (optional) ──────────────────────────────")
   console.log()
@@ -346,11 +364,37 @@ async function main() {
   )
   console.log()
 
+  console.log("  ── Discord (optional) ───────────────────────────────")
+  console.log()
+  const discordBotToken = await ask(
+    "Bot token",
+    "Create a Discord bot in the Developer Portal, paste the token, or press Enter to skip:",
+    "DISCORD_BOT_TOKEN",
+  )
+  console.log()
+
+  let discordAllowedUserIds = existing["DISCORD_ALLOWED_USER_IDS"] || ""
+  if (discordBotToken) {
+    discordAllowedUserIds = await ask(
+      "Allowed user IDs",
+      "Comma-separated Discord user IDs that are allowed to talk to the bot:",
+      "DISCORD_ALLOWED_USER_IDS",
+      { required: true, validate: validateDiscordUserIds },
+    )
+    console.log()
+  } else {
+    discordAllowedUserIds = ""
+  }
+
+  if (!botToken && !whatsappJid && !discordBotToken) {
+    throw new Error("Configure at least one messaging channel (Telegram, WhatsApp, or Discord).")
+  }
+
   rl.close()
 
   const env = `\
 # ── Messaging Channels ─────────────────────────────────────────
-# Configure at least one channel (WhatsApp or Telegram).
+# Configure at least one channel (WhatsApp, Telegram, or Discord).
 
 # WhatsApp (optional — skip if only using Telegram)
 GATEWAY_ALLOWLIST=${whatsappJid}
@@ -358,6 +402,11 @@ GATEWAY_ALLOWLIST=${whatsappJid}
 # Telegram
 TELEGRAM_BOT_TOKEN=${botToken}
 TELEGRAM_ALLOWLIST=${chatId}
+
+# Discord
+DISCORD_BOT_TOKEN=${discordBotToken}
+DISCORD_ALLOWED_USER_IDS=${discordAllowedUserIds}
+DISCORD_REQUIRE_MENTION=${existing["DISCORD_REQUIRE_MENTION"] || "true"}
 
 # ── Agent Backend ─────────────────────────────────────────────
 AGENT_BACKEND=${backend}

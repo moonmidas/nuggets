@@ -93,6 +93,15 @@ export class AgentPool {
     }, PI_IDLE_TIMEOUT_MS);
   }
 
+  kill(jid: string): void {
+    const session = this.sessions.get(jid);
+    if (!session) return;
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    session.rpc.stop();
+    this.sessions.delete(jid);
+    log.info({ jid, backend: AGENT_BACKEND }, "Agent session killed (error recovery)");
+  }
+
   stopAll(): void {
     for (const [jid, session] of this.sessions) {
       if (session.idleTimer) clearTimeout(session.idleTimer);

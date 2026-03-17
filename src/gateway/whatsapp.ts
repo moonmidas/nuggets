@@ -10,7 +10,12 @@ import { Boom } from "@hapi/boom";
 import pino from "pino";
 // @ts-ignore no types available
 import qrcode from "qrcode-terminal";
-import { AUTH_DIR, isAllowed } from "./config.js";
+import { AUTH_DIR, isAllowedWhatsAppJid } from "./config.js";
+import { parseWhatsAppConversationId, whatsappConversationId } from "./conversation-id.js";
+import {
+  buildUnsupportedAttachmentNotice,
+  type OutboundMessage,
+} from "./messages.js";
 
 const log = pino({ name: "whatsapp" });
 
@@ -24,7 +29,7 @@ export interface WhatsAppConnection {
   /** Resolves when connection is established and QR is scanned */
   ready: Promise<void>;
   /** Send a text message (tracks ID to avoid processing our own echo) */
-  sendMessage: (jid: string, text: string) => Promise<unknown>;
+  sendMessage: (conversationId: string, payload: OutboundMessage) => Promise<unknown>;
 }
 
 async function getWaVersion(): Promise<[number, number, number]> {
@@ -116,7 +121,7 @@ export async function connectWhatsApp(
         const jid = msg.key.remoteJid;
         if (!jid) continue;
 
-        if (!isAllowed(jid)) {
+        if (!isAllowedWhatsAppJid(jid)) {
           log.debug({ jid }, "Message from non-allowlisted JID — ignoring");
           continue;
         }
@@ -131,7 +136,7 @@ export async function connectWhatsApp(
         }
 
         log.info({ jid, text: text.slice(0, 80) }, "Incoming message");
-        onMessage(jid, text).catch((err) => {
+        onMessage(whatsappConversationId(jid), text).catch((err) => {
           log.error({ jid, err }, "Message handler error");
         });
       }
@@ -140,7 +145,10 @@ export async function connectWhatsApp(
 
   await createSocket();
 
-  async function sendMessage(jid: string, text: string) {
+  async function sendMessage(conversationId: string, payload: OutboundMessage) {
+    const jid = parseWhatsAppConversationId(conversationId);
+    const suffix = buildUnsupportedAttachmentNotice(payload.attachments || []);
+    const text = [payload.text, suffix].filter(Boolean).join("\n\n");
     const sent = await sock.sendMessage(jid, { text });
     if (sent?.key?.id) {
       sentMessageIds.add(sent.key.id);

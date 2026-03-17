@@ -5,17 +5,25 @@ import {
   SESSIONS_DIR,
   AUTH_DIR,
   ALLOWLIST,
+  DISCORD_BOT_TOKEN,
   GATEWAY_DIR,
   TELEGRAM_BOT_TOKEN,
   TELEGRAM_ALLOWLIST,
 } from "./config.js";
 import { AgentPool } from "./agent-pool.js";
+import {
+  conversationPrefix,
+  telegramConversationId,
+  whatsappConversationId,
+} from "./conversation-id.js";
+import { connectDiscord, type DiscordConnection } from "./discord.js";
 import { connectWhatsApp } from "./whatsapp.js";
 import { connectTelegram, type TelegramConnection } from "./telegram.js";
-import { createRouter, type SendFn } from "./router.js";
+import { createRouter } from "./router.js";
 import { EventQueue } from "./event-queue.js";
 import { CronScheduler } from "./cron.js";
 import { HeartbeatManager } from "./heartbeat.js";
+import type { SendFn } from "./messages.js";
 
 const log = pino({ name: "gateway" });
 
@@ -33,17 +41,12 @@ async function main() {
   const cron = new CronScheduler(eventQueue);
   const pool = new AgentPool();
 
-  // Unified send function — routes to correct channel based on ID format
-  // WhatsApp JIDs contain "@", Telegram chat IDs are numeric
+  // Route outbound messages by explicit conversation ID prefix.
   const senders = new Map<string, SendFn>();
 
-  function universalSend(id: string, text: string): Promise<unknown> {
-    const sender = senders.get(id);
-    if (sender) return sender(id, text);
-    // Fallback: guess channel by ID format
-    for (const [, s] of senders) {
-      return s(id, text);
-    }
+  function universalSend(id: string, payload: Parameters<SendFn>[1]): Promise<unknown> {
+    const sender = senders.get(conversationPrefix(id));
+    if (sender) return sender(id, payload);
     log.error({ id }, "No sender registered for this ID");
     return Promise.resolve();
   }
@@ -55,23 +58,16 @@ async function main() {
   if (ALLOWLIST.size > 0) {
     log.info({ count: ALLOWLIST.size }, "WhatsApp allowlist configured");
     try {
-      const conn = await connectWhatsApp(router);
-      // Register WhatsApp sender for all allowlisted JIDs
-      for (const jid of ALLOWLIST) {
-        senders.set(jid, conn.sendMessage);
-      }
-      // Also register a catch-all pattern matcher for new JIDs
-      const origSend = conn.sendMessage;
-      const waRouter = async (jid: string, text: string) => {
-        if (jid.includes("@")) {
-          senders.set(jid, origSend);
-          return origSend(jid, text);
-        }
-        throw new Error(`Not a WhatsApp JID: ${jid}`);
-      };
+      const conn = await connectWhatsApp(async (jid, text) => {
+        cron.setDefaultJid(jid);
+        heartbeat.register(jid);
+        await router(jid, text);
+      });
+      senders.set("whatsapp:", conn.sendMessage);
+
       // Set default JID for cron
       if (ALLOWLIST.size === 1) {
-        const defaultJid = [...ALLOWLIST][0];
+        const defaultJid = whatsappConversationId([...ALLOWLIST][0]);
         cron.setDefaultJid(defaultJid);
         heartbeat.register(defaultJid);
         log.info({ jid: defaultJid }, "Default JID set from WhatsApp allowlist");
@@ -88,6 +84,7 @@ async function main() {
 
   // --- Telegram ---
   let tgConnection: TelegramConnection | null = null;
+  let discordConnection: DiscordConnection | null = null;
   if (TELEGRAM_BOT_TOKEN) {
     log.info(
       { allowlistCount: TELEGRAM_ALLOWLIST.size },
@@ -96,20 +93,16 @@ async function main() {
 
     // Wrap router for Telegram: agent response goes through Telegram sendMessage
     tgConnection = connectTelegram(TELEGRAM_BOT_TOKEN, async (chatId, text) => {
-      // Register sender for this chat
-      senders.set(chatId, tgConnection!.sendMessage);
+      cron.setDefaultJid(chatId);
       heartbeat.register(chatId);
       await router(chatId, text);
     });
 
-    // Register senders for allowlisted Telegram chats
-    for (const chatId of TELEGRAM_ALLOWLIST) {
-      senders.set(chatId, tgConnection.sendMessage);
-    }
+    senders.set("telegram:", tgConnection.sendMessage);
 
     // Set default JID for cron if no WhatsApp default
     if (!waConnected && TELEGRAM_ALLOWLIST.size === 1) {
-      const defaultId = [...TELEGRAM_ALLOWLIST][0];
+      const defaultId = telegramConversationId([...TELEGRAM_ALLOWLIST][0]);
       cron.setDefaultJid(defaultId);
       heartbeat.register(defaultId);
       log.info({ chatId: defaultId }, "Default ID set from Telegram allowlist");
@@ -120,8 +113,23 @@ async function main() {
     log.info("No TELEGRAM_BOT_TOKEN — skipping Telegram");
   }
 
-  if (!waConnected && !tgConnection) {
-    log.error("No channels configured — set GATEWAY_ALLOWLIST and/or TELEGRAM_BOT_TOKEN");
+  // --- Discord ---
+  if (DISCORD_BOT_TOKEN) {
+    log.info("Discord bot token found — starting bot");
+    discordConnection = connectDiscord(DISCORD_BOT_TOKEN, async (conversationId, text) => {
+      cron.setDefaultJid(conversationId);
+      heartbeat.register(conversationId);
+      await router(conversationId, text);
+    });
+    senders.set("discord:", discordConnection.sendMessage);
+    await discordConnection.ready;
+    log.info("Discord bot started");
+  } else {
+    log.info("No DISCORD_BOT_TOKEN — skipping Discord");
+  }
+
+  if (!waConnected && !tgConnection && !discordConnection) {
+    log.error("No channels configured — set GATEWAY_ALLOWLIST, TELEGRAM_BOT_TOKEN, and/or DISCORD_BOT_TOKEN");
     process.exit(1);
   }
 
@@ -135,6 +143,7 @@ async function main() {
     heartbeat.stopAll();
     pool.stopAll();
     if (tgConnection) tgConnection.stop();
+    if (discordConnection) discordConnection.stop();
     process.exit(0);
   };
 

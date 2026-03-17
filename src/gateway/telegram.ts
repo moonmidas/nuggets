@@ -1,6 +1,12 @@
 import { Bot, type Context } from "grammy";
 import pino from "pino";
-import { isAllowed } from "./config.js";
+import { isAllowedTelegramChat } from "./config.js";
+import { parseTelegramConversationId, telegramConversationId } from "./conversation-id.js";
+import {
+  buildUnsupportedAttachmentNotice,
+  splitMessage,
+  type OutboundMessage,
+} from "./messages.js";
 
 const log = pino({ name: "telegram" });
 const TG_MAX_LENGTH = 4000;
@@ -9,7 +15,7 @@ export type TelegramMessageHandler = (chatId: string, text: string) => Promise<v
 
 export interface TelegramConnection {
   bot: Bot;
-  sendMessage: (chatId: string, text: string) => Promise<void>;
+  sendMessage: (conversationId: string, payload: OutboundMessage) => Promise<void>;
   stop: () => void;
 }
 
@@ -33,7 +39,7 @@ export function connectTelegram(
     );
 
     // Allowlist check (use chatId as the identifier)
-    if (!isAllowed(chatId)) {
+    if (!isAllowedTelegramChat(chatId)) {
       log.warn({ chatId, from: from?.username }, "Message from non-allowlisted chat — add this chatId to TELEGRAM_ALLOWLIST");
       return;
     }
@@ -44,7 +50,7 @@ export function connectTelegram(
     }, 4000);
 
     try {
-      await onMessage(chatId, text);
+      await onMessage(telegramConversationId(chatId), text);
     } finally {
       clearInterval(typingInterval);
     }
@@ -60,7 +66,10 @@ export function connectTelegram(
     drop_pending_updates: true,
   });
 
-  async function sendMessage(chatId: string, text: string) {
+  async function sendMessage(conversationId: string, payload: OutboundMessage) {
+    const chatId = parseTelegramConversationId(conversationId);
+    const suffix = buildUnsupportedAttachmentNotice(payload.attachments || []);
+    const text = [payload.text, suffix].filter(Boolean).join("\n\n");
     const chunks = splitMessage(text, TG_MAX_LENGTH);
     for (const chunk of chunks) {
       try {
@@ -81,27 +90,4 @@ export function connectTelegram(
   }
 
   return { bot, sendMessage, stop };
-}
-
-function splitMessage(text: string, maxLen: number): string[] {
-  if (text.length <= maxLen) return [text];
-
-  const chunks: string[] = [];
-  let remaining = text;
-
-  while (remaining.length > maxLen) {
-    let splitIdx = remaining.lastIndexOf("\n", maxLen);
-    if (splitIdx < maxLen * 0.3) {
-      splitIdx = remaining.lastIndexOf(" ", maxLen);
-    }
-    if (splitIdx < maxLen * 0.3) {
-      splitIdx = maxLen;
-    }
-
-    chunks.push(remaining.slice(0, splitIdx));
-    remaining = remaining.slice(splitIdx).trimStart();
-  }
-
-  if (remaining) chunks.push(remaining);
-  return chunks;
 }

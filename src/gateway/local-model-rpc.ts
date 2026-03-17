@@ -142,7 +142,7 @@ function buildLocalModelSystemPrompt(provider: string): string {
   const providerName = provider || "local model";
   return [
     `You are Nuggets running through ${providerName}.`,
-    "You are chatting with the user through Telegram or WhatsApp.",
+    "You are chatting with the user through a messaging app like Telegram, WhatsApp, or Discord.",
     "Reply naturally and concisely, like a human texting.",
     "You do not have shell, file, or scheduling tools in this mode.",
     "If the user asks you to remember something for later, explain that this backend is conversational-only.",

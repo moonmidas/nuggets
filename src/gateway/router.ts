@@ -2,11 +2,9 @@ import pino from "pino";
 import { AgentPool } from "./agent-pool.js";
 import { EventQueue, type ProactiveEvent } from "./event-queue.js";
 import { HeartbeatManager } from "./heartbeat.js";
+import { parseOutboundMessage, type SendFn } from "./messages.js";
 
 const log = pino({ name: "router" });
-const WA_MAX_LENGTH = 4000;
-
-export type SendFn = (jid: string, text: string) => Promise<unknown>;
 
 /** Per-JID message queue to serialize concurrent messages */
 const queues = new Map<string, Promise<void>>();
@@ -34,7 +32,6 @@ export function createRouter(
     );
   });
 
-  // Return the WhatsApp message handler
   return async (jid: string, text: string): Promise<void> => {
     // Touch heartbeat on every incoming message
     heartbeat.register(jid);
@@ -69,17 +66,14 @@ async function handleMessage(
       response = "(No response from agent)";
     }
 
-    // Split long messages for WhatsApp readability
-    const chunks = splitMessage(response, WA_MAX_LENGTH);
-    for (const chunk of chunks) {
-      await send(jid, chunk);
-    }
+    await send(jid, parseOutboundMessage(response));
 
     log.info({ jid, responseLen: response.length }, "Reply sent");
   } catch (err) {
     log.error({ jid, err }, "Error handling message");
+    pool.kill(jid);
     try {
-      await send(jid, "Sorry, something went wrong. Please try again.");
+      await send(jid, { text: "Sorry, something went wrong. Please try again." });
     } catch (sendErr) {
       log.error({ jid, sendErr }, "Failed to send error message");
     }
@@ -113,10 +107,7 @@ async function handleProactiveEvent(
       return;
     }
 
-    const chunks = splitMessage(response, WA_MAX_LENGTH);
-    for (const chunk of chunks) {
-      await send(event.jid, chunk);
-    }
+    await send(event.jid, parseOutboundMessage(response));
 
     log.info({ jid: event.jid, type: event.type, responseLen: response.length }, "Proactive reply sent");
   } catch (err) {
@@ -124,30 +115,4 @@ async function handleProactiveEvent(
   } finally {
     pool.markIdle(event.jid);
   }
-}
-
-function splitMessage(text: string, maxLen: number): string[] {
-  if (text.length <= maxLen) return [text];
-
-  const chunks: string[] = [];
-  let remaining = text;
-
-  while (remaining.length > maxLen) {
-    // Try to split at a newline
-    let splitIdx = remaining.lastIndexOf("\n", maxLen);
-    if (splitIdx < maxLen * 0.3) {
-      // No good newline — split at space
-      splitIdx = remaining.lastIndexOf(" ", maxLen);
-    }
-    if (splitIdx < maxLen * 0.3) {
-      // No good space either — hard split
-      splitIdx = maxLen;
-    }
-
-    chunks.push(remaining.slice(0, splitIdx));
-    remaining = remaining.slice(splitIdx).trimStart();
-  }
-
-  if (remaining) chunks.push(remaining);
-  return chunks;
 }
