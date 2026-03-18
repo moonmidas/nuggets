@@ -50,6 +50,15 @@ The proactive system now does three things:
 - `nuggets.ts` - `nuggets`, `createNote`, `addLink`, `editNote`, `searchNotes`
 - `proactive.ts` - `schedule` and `reflectAndCleanMemory`
 
+### Project Skills (`.pi/skills/`)
+
+- Skills are reusable behavioral playbooks stored as Pi-compatible `SKILL.md` files.
+- Nuggets now loads project skills from `.pi/skills/` for every backend.
+- Pi receives them as real Pi skills via `--skill`.
+- Codex receives the same skill catalog in its prompt and can inspect the skill files from disk.
+- The local backend inlines the skill contents because it has no file tools.
+- Add extra skill files or directories with `AGENT_SKILL_PATHS=/abs/path/one,/abs/path/two`.
+
 ## How Memory Works
 
 ### Fact layer
@@ -110,15 +119,18 @@ npm run dev
 
 `AGENT_BACKEND=pi`
 - Uses the Pi extensions in `.pi/extensions/`
+- Loads Pi-compatible skills from `.pi/skills/` and `AGENT_SKILL_PATHS`
 - Exposes fact tools, graph tools, scheduling, and memory reflection
 
 `AGENT_BACKEND=codex`
 - Uses `codex exec` / `codex exec resume`
 - Prompts Codex to use Nuggets recall-first behavior and gateway scheduling
+- Exposes the same project skills catalog so Codex can read the relevant `SKILL.md` files on demand
 
 `AGENT_BACKEND=local`
 - Talks directly to an OpenAI-compatible local server
 - Conversational only, no local tool use
+- Inlines project skill contents into the system prompt
 
 ## How It Flows
 
@@ -182,6 +194,10 @@ src/
 .pi/extensions/
   nuggets.ts
   proactive.ts
+
+.pi/skills/
+  nuggets-memory/
+    SKILL.md
 ```
 
 ## Scripts

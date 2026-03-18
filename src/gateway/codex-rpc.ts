@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import pino from "pino";
 import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
+import { formatSkillsCatalogForPrompt, type GatewaySkill } from "./skills.js";
 
 const log = pino({ name: "codex-rpc" });
 
@@ -11,6 +12,7 @@ interface CodexRpcOptions {
   useOss?: boolean;
   localProvider?: string;
   fullAuto?: boolean;
+  skills?: GatewaySkill[];
 }
 
 interface CodexJsonEvent {
@@ -199,7 +201,7 @@ export class CodexRpc implements AgentSession {
   }
 
   private buildArgs(message: string): string[] {
-    const prompt = buildCodexPrompt(message);
+    const prompt = buildCodexPrompt(message, this.options.skills ?? []);
     const args = this.threadId
       ? ["exec", "resume", this.threadId, prompt]
       : ["exec", prompt];
@@ -236,8 +238,8 @@ export class CodexRpc implements AgentSession {
   }
 }
 
-function buildCodexPrompt(message: string): string {
-  return [
+function buildCodexPrompt(message: string, skills: GatewaySkill[]): string {
+  const prompt = [
     "You are Nuggets running through Codex.",
     "You are chatting with the user through a messaging app like Telegram, WhatsApp, or Discord, so write natural text messages rather than formal reports.",
     "You have access to the user's local machine and repo.",
@@ -245,9 +247,19 @@ function buildCodexPrompt(message: string): string {
     "After you discover something useful, cache it with `nuggets remember <nugget> \"<key>\" \"<value>\"`.",
     "When the user asks for a reminder or recurring message, write a JSON line into `.gateway/cron/requests.jsonl`.",
     "Use action=add with cron, prompt, oneShot, and timestamp fields; use action=remove to delete a schedule; read `.gateway/cron/jobs.json` to inspect active schedules.",
+    "Incoming prompts may include a separate `Structured message context JSON` block with attachments and reply metadata; treat that JSON as authoritative structured context rather than part of the raw message text.",
+    "If an attachment object includes a local `path`, that file already exists on disk and you can inspect it with your normal file tools.",
     "If the user explicitly asks you to send a local file and the chat platform supports attachments, include one line per file exactly like `[[attachment:/absolute/path/to/file]]`.",
     "Only use attachment lines for files that already exist on disk, and keep any explanatory text outside those lines.",
     "If a heartbeat asks whether there is anything worth saying and there truly is not, respond with exactly: NOTHING.",
+  ].join("\n");
+
+  return [
+    prompt,
+    formatSkillsCatalogForPrompt(
+      skills,
+      "Use your file or shell tools to inspect a skill file when the task matches its description.",
+    ),
     "",
     "User message:",
     message,

@@ -8,6 +8,7 @@ export const PROJECT_ROOT = resolve(import.meta.dirname, "..", "..");
 export const GATEWAY_DIR = resolve(PROJECT_ROOT, ".gateway");
 export const SESSIONS_DIR = resolve(GATEWAY_DIR, "sessions");
 export const AUTH_DIR = resolve(GATEWAY_DIR, "auth");
+export const ATTACHMENTS_DIR = resolve(GATEWAY_DIR, "attachments");
 
 export const ALLOWLIST: Set<string> = new Set(
   (process.env.GATEWAY_ALLOWLIST || "")
@@ -55,9 +56,19 @@ function normalizeBaseUrl(url: string): string {
   return trimmed;
 }
 
+function splitListEnv(value: string): string[] {
+  return value
+    .split(/[\n,]/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 export const AGENT_BACKEND = (process.env.AGENT_BACKEND || "pi").trim().toLowerCase();
 export const AGENT_PROVIDER = process.env.AGENT_PROVIDER || process.env.PI_PROVIDER || "anthropic";
 export const AGENT_MODEL = process.env.AGENT_MODEL || process.env.PI_MODEL || "";
+export const AGENT_SKILL_PATHS = splitListEnv(
+  process.env.AGENT_SKILL_PATHS || process.env.PI_SKILL_PATHS || "",
+);
 
 export const PI_PROVIDER = AGENT_PROVIDER;
 export const PI_MODEL = AGENT_MODEL;
