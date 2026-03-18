@@ -62,7 +62,7 @@ export class LocalModelRpc implements AgentSession {
 
     const systemPrompt = buildLocalModelSystemPrompt(
       this.options.provider,
-      this.options.skills ?? [],
+      options.skills ?? [],
     );
     const nextHistory: ChatMessage[] = [
       ...this.history,
@@ -155,7 +155,7 @@ function buildLocalModelSystemPrompt(provider: string, skills: GatewaySkill[]): 
     "You do not have shell, file, or scheduling tools in this mode.",
     "If the user asks you to remember something for later, explain that this backend is conversational-only.",
     "If there is truly nothing to say in response to a heartbeat prompt, answer with exactly: NOTHING",
-    formatInlineSkillsForPrompt(skills),
+    formatInlineSkillsForPrompt(skills, "Active project skills for this request:", "local"),
   ].join("\n");
 }
 

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
 import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
-import type { GatewaySkill } from "./skills.js";
+import { formatActiveSkillsNotice, type GatewaySkill } from "./skills.js";
 
 const log = pino({ name: "pi-rpc" });
 
@@ -55,7 +55,11 @@ export class PiRpc extends EventEmitter implements AgentSession {
     }
     if (this.resolvedProvider) args.push("--provider", this.resolvedProvider);
     if (this.model) args.push("--model", this.model);
-    for (const skillPath of new Set(this.skills.map((skill) => skill.filePath))) {
+    for (const skillPath of new Set(
+      this.skills
+        .filter((skill) => skill.adapters.pi?.enabled !== false)
+        .map((skill) => skill.filePath),
+    )) {
       args.push("--skill", skillPath);
     }
     args.push("--append-system-prompt", [
@@ -118,7 +122,12 @@ export class PiRpc extends EventEmitter implements AgentSession {
     if (!this.alive) throw new Error("Pi process not running");
 
     const id = this.nextId++;
-    const req: Record<string, unknown> = { id, type: "prompt", message };
+    const activeSkillsNotice = formatActiveSkillsNotice(options.skills ?? []);
+    const req: Record<string, unknown> = {
+      id,
+      type: "prompt",
+      message: activeSkillsNotice ? `${activeSkillsNotice}\n\n${message}` : message,
+    };
     if (options.images?.length) req.images = options.images;
     const idleTimeout = options.idleTimeout ?? 43_200_000; // 12 hours of silence = timeout (not total time)
 

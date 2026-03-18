@@ -1,3 +1,5 @@
+import type { GatewaySkill } from "./skills.js";
+
 export interface RpcEvent {
   id?: number;
   type: string;
@@ -12,6 +14,7 @@ export interface PromptResult {
 export interface PromptOptions {
   images?: string[];
   idleTimeout?: number;
+  skills?: GatewaySkill[];
   onEvent?: (event: RpcEvent) => void | Promise<void>;
 }
 

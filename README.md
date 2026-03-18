@@ -50,14 +50,17 @@ The proactive system now does three things:
 - `nuggets.ts` - `nuggets`, `createNote`, `addLink`, `editNote`, `searchNotes`
 - `proactive.ts` - `schedule` and `reflectAndCleanMemory`
 
-### Project Skills (`.pi/skills/`)
+### Project Skills (`skills/`)
 
-- Skills are reusable behavioral playbooks stored as Pi-compatible `SKILL.md` files.
-- Nuggets now loads project skills from `.pi/skills/` for every backend.
-- Pi receives them as real Pi skills via `--skill`.
-- Codex receives the same skill catalog in its prompt and can inspect the skill files from disk.
-- The local backend inlines the skill contents because it has no file tools.
-- Add extra skill files or directories with `AGENT_SKILL_PATHS=/abs/path/one,/abs/path/two`.
+- Skills live in a Nuggets-owned registry at `skills/<id>/skill.json` plus `SKILL.md`.
+- `skill.json` stores metadata like `scope`, `triggers`, `requires`, and backend `adapters`.
+- `SKILL.md` stays Pi-compatible, so Pi can still load the same skill directory directly.
+- Pi receives the skills as real Pi skills via `--skill`.
+- Codex gets the registry catalog plus any active skill instructions in the prompt.
+- The local backend inlines active skill contents because it has no file tools.
+- Plain Pi-style fallback skills in `.pi/skills/` still work for compatibility.
+- Add extra skill files or directories with `AGENT_SKILL_PATHS=/abs/path/one,/another/skill-dir`.
+- Manage sticky skills in chat with `/skills`, `/skill use reviewer`, `/skill remove reviewer`, and `/skill clear`.
 
 ## How Memory Works
 
@@ -119,7 +122,7 @@ npm run dev
 
 `AGENT_BACKEND=pi`
 - Uses the Pi extensions in `.pi/extensions/`
-- Loads Pi-compatible skills from `.pi/skills/` and `AGENT_SKILL_PATHS`
+- Loads registry skills from `skills/`, compatible fallback skills from `.pi/skills/`, and extra paths from `AGENT_SKILL_PATHS`
 - Exposes fact tools, graph tools, scheduling, and memory reflection
 
 `AGENT_BACKEND=codex`
@@ -149,6 +152,7 @@ Gateway -> router -> backend session
   +-> heartbeat
   +-> cron
   +-> maintenance events
+  +-> sticky skill state per conversation
 ```
 
 Normal path:
@@ -195,9 +199,25 @@ src/
   nuggets.ts
   proactive.ts
 
-.pi/skills/
+skills/
   nuggets-memory/
+    skill.json
     SKILL.md
+  reviewer/
+    skill.json
+    SKILL.md
+  planner/
+    skill.json
+    SKILL.md
+  debugger/
+    skill.json
+    SKILL.md
+  researcher/
+    skill.json
+    SKILL.md
+
+.pi/skills/
+  ... compatibility fallback skills ...
 ```
 
 ## Scripts

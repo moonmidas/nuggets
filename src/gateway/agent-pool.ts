@@ -118,6 +118,16 @@ export class AgentPool {
     return this.sessions.size;
   }
 
+  getSkills(): GatewaySkill[] {
+    return this.getLoadedSkills();
+  }
+
+  getSessionDir(jid: string): string {
+    const sessionDir = resolve(SESSIONS_DIR, jidHash(jid));
+    mkdirSync(sessionDir, { recursive: true });
+    return sessionDir;
+  }
+
   private createSession(sessionDir: string): AgentSession {
     const skills = this.getLoadedSkills();
 

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import pino from "pino";
 import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
-import { formatSkillsCatalogForPrompt, type GatewaySkill } from "./skills.js";
+import { formatInlineSkillsForPrompt, formatSkillsCatalogForPrompt, type GatewaySkill } from "./skills.js";
 
 const log = pino({ name: "codex-rpc" });
 
@@ -67,7 +67,7 @@ export class CodexRpc implements AgentSession {
       unlinkSync(this.outputPath);
     }
 
-    const args = this.buildArgs(message);
+    const args = this.buildArgs(message, options.skills ?? []);
     const events: RpcEvent[] = [];
     let lastAgentMessage = "";
 
@@ -200,8 +200,8 @@ export class CodexRpc implements AgentSession {
     }
   }
 
-  private buildArgs(message: string): string[] {
-    const prompt = buildCodexPrompt(message, this.options.skills ?? []);
+  private buildArgs(message: string, activeSkills: GatewaySkill[]): string[] {
+    const prompt = buildCodexPrompt(message, this.options.skills ?? [], activeSkills);
     const args = this.threadId
       ? ["exec", "resume", this.threadId, prompt]
       : ["exec", prompt];
@@ -238,7 +238,11 @@ export class CodexRpc implements AgentSession {
   }
 }
 
-function buildCodexPrompt(message: string, skills: GatewaySkill[]): string {
+function buildCodexPrompt(
+  message: string,
+  skills: GatewaySkill[],
+  activeSkills: GatewaySkill[],
+): string {
   const prompt = [
     "You are Nuggets running through Codex.",
     "You are chatting with the user through a messaging app like Telegram, WhatsApp, or Discord, so write natural text messages rather than formal reports.",
@@ -259,7 +263,9 @@ function buildCodexPrompt(message: string, skills: GatewaySkill[]): string {
     formatSkillsCatalogForPrompt(
       skills,
       "Use your file or shell tools to inspect a skill file when the task matches its description.",
+      "codex",
     ),
+    formatInlineSkillsForPrompt(activeSkills, "Active project skills for this request:", "codex"),
     "",
     "User message:",
     message,
