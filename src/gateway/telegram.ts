@@ -55,7 +55,6 @@ export function connectTelegram(
   // Start polling
   bot.start({
     onStart: () => log.info("Telegram bot started (polling)"),
-    drop_pending_updates: true,
   });
 
   async function sendMessage(conversationId: string, payload: OutboundMessage) {
