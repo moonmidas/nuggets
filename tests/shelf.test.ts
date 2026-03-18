@@ -139,4 +139,57 @@ describe("NuggetShelf", () => {
     expect(result.merged).toBeGreaterThanOrEqual(1);
     expect(result.hidden).toBeGreaterThanOrEqual(1);
   });
+
+  it("keeps self and user notes separate during reflection", () => {
+    const shelf = new NuggetShelf({ saveDir: tmpDir, autoSave: false });
+    shelf.create("memory", { D: 512, banks: 2 });
+
+    shelf.createNote("memory", "self:voice", "casual lowercase", [], {
+      scope: "self",
+      subject: "assistant:self",
+      type: "self_model",
+      source: "agent_reflection",
+      stability: "durable",
+    });
+    shelf.createNote("memory", "user:voice", "casual lowercase", [], {
+      scope: "user",
+      subject: "user:primary",
+      type: "preference",
+      source: "explicit_user",
+      stability: "durable",
+    });
+
+    const result = shelf.reflectAndCleanMemory("memory", 10);
+    const notes = shelf.listNotes("memory", { includeHidden: true });
+
+    expect(result.merged).toBe(0);
+    expect(notes.filter((note) => !note.hidden)).toHaveLength(2);
+    expect(notes.map((note) => note.scope).sort()).toEqual(["self", "user"]);
+  });
+
+  it("filters note search across the shelf by scope", () => {
+    const shelf = new NuggetShelf({ saveDir: tmpDir, autoSave: false });
+    shelf.create("memory", { D: 512, banks: 2 });
+
+    shelf.createNote("memory", "self:identity", "name is astra", [], {
+      scope: "self",
+      subject: "assistant:self",
+      type: "self_model",
+      source: "agent_reflection",
+    });
+    shelf.createNote("memory", "user:identity", "name is esteban", [], {
+      scope: "user",
+      subject: "user:primary",
+      type: "fact",
+      source: "explicit_user",
+    });
+
+    const selfResults = shelf.searchNotes("identity", "memory", 10, { scope: "self" });
+    const userResults = shelf.searchNotes("identity", "memory", 10, { scope: "user" });
+
+    expect(selfResults).toHaveLength(1);
+    expect(selfResults[0].note.subject).toBe("assistant:self");
+    expect(userResults).toHaveLength(1);
+    expect(userResults[0].note.subject).toBe("user:primary");
+  });
 });

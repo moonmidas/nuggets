@@ -14,12 +14,6 @@ export interface ProgressTransport {
   endTyping?: () => Promise<void>;
 }
 
-export interface IncomingMessage {
-  conversationId: string;
-  text: string;
-  progress?: ProgressController;
-}
-
 interface ProgressSnapshot {
   acknowledgment?: string;
   cognition?: string;

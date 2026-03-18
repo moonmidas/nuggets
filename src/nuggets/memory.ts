@@ -31,8 +31,12 @@ import {
   unbind,
 } from "./core.js";
 import {
+  type GraphNoteMetaInput,
+  hasScopedKeyPrefix,
   NuggetGraph,
   type MemoryNote,
+  type NoteFilterOptions,
+  prefixScopedKey,
   type SearchNotesResult,
 } from "./graph.js";
 
@@ -115,7 +119,7 @@ export class Nugget {
     this.graph = new NuggetGraph(this.saveDir, this.name, this.D);
   }
 
-  remember(key: string, value: string): void {
+  remember(key: string, value: string, noteMeta?: GraphNoteMetaInput): void {
     key = key.trim();
     value = value.trim();
     if (!key || !value) return;
@@ -137,7 +141,7 @@ export class Nugget {
       }
     }
 
-    this._syncFactNote(fact);
+    this._syncFactNote(fact, noteMeta);
     this._dirty = true;
     if (this.autoSave) this.save();
   }
@@ -207,7 +211,7 @@ export class Nugget {
     }));
   }
 
-  listNotes(opts?: { includeHidden?: boolean }): MemoryNote[] {
+  listNotes(opts?: NoteFilterOptions): MemoryNote[] {
     return this.graph.listNotes(opts);
   }
 
@@ -215,14 +219,25 @@ export class Nugget {
     return this.graph.getNote(noteId);
   }
 
-  createNote(title: string, content: string, tags: string[] = []): MemoryNote {
-    return this.graph.createNote(title, content, tags);
+  createNote(
+    title: string,
+    content: string,
+    tags: string[] = [],
+    meta?: GraphNoteMetaInput,
+  ): MemoryNote {
+    return this.graph.createNote(title, content, tags, meta);
   }
 
   editNote(
     noteId: string,
     newContent: string,
-    updates?: { tags?: string[]; title?: string; hidden?: boolean; rewrittenAt?: string },
+    updates?: {
+      tags?: string[];
+      title?: string;
+      hidden?: boolean;
+      rewrittenAt?: string;
+      noteMeta?: GraphNoteMetaInput;
+    },
   ): MemoryNote | null {
     const previous = this.graph.getNote(noteId);
     const updated = this.graph.editNote(noteId, newContent, updates);
@@ -310,8 +325,8 @@ export class Nugget {
     return merged;
   }
 
-  searchNotes(query: string, limit = 5): SearchNotesResult[] {
-    return this.graph.searchNotes(query, limit);
+  searchNotes(query: string, limit = 5, opts?: NoteFilterOptions): SearchNotesResult[] {
+    return this.graph.searchNotes(query, limit, opts);
   }
 
   clear(): void {
@@ -402,24 +417,51 @@ export class Nugget {
     nugget._tempT = cfg.temp_T ?? nugget._tempT;
     nugget._orthIters = cfg.orth_iters ?? nugget._orthIters;
 
-    nugget._facts = (data.facts || []).map((fact) => ({
-      key: fact.key,
-      value: fact.value,
-      hits: fact.hits ?? 0,
-      last_hit_session: fact.last_hit_session ?? "",
-    }));
+    const migratedFacts = new Map<string, Fact>();
+    let didMigrateKeys = false;
+    for (const fact of data.facts || []) {
+      const scopedKey = hasScopedKeyPrefix(fact.key)
+        ? fact.key
+        : prefixScopedKey(fact.key, fact.value);
+      if (scopedKey !== fact.key) {
+        didMigrateKeys = true;
+        nugget.graph.removeFactNote(fact.key);
+      }
+
+      const existing = migratedFacts.get(scopedKey.toLowerCase());
+      if (!existing) {
+        migratedFacts.set(scopedKey.toLowerCase(), {
+          key: scopedKey,
+          value: fact.value,
+          hits: fact.hits ?? 0,
+          last_hit_session: fact.last_hit_session ?? "",
+        });
+        continue;
+      }
+
+      existing.key = scopedKey;
+      existing.value = fact.value;
+      existing.hits = Math.max(existing.hits, fact.hits ?? 0);
+      existing.last_hit_session = fact.last_hit_session || existing.last_hit_session;
+    }
+
+    nugget._facts = [...migratedFacts.values()];
 
     nugget._syncGraphFromFacts();
     if (nugget._facts.length > 0) {
       nugget._rebuild();
     }
+    if (didMigrateKeys) {
+      nugget.save(path);
+    }
     return nugget;
   }
 
-  private _syncFactNote(fact: Fact): void {
+  private _syncFactNote(fact: Fact, noteMeta?: GraphNoteMetaInput): void {
     this.graph.upsertFactNote(fact.key, fact.value, {
       hits: fact.hits,
       lastHitSession: fact.last_hit_session,
+      noteMeta,
     });
   }
 

@@ -39,16 +39,77 @@ interface NoteToolDetails {
 	error?: string;
 }
 
+type MemoryScopeParam = "user" | "self" | "shared" | "all";
+
 // ---------------------------------------------------------------------------
 // Shelf instance — direct library access (no CLI bridge)
 // ---------------------------------------------------------------------------
 
+const MEMORY_NUGGET = "memory";
+const USER_SUBJECT = "user:primary";
+const SELF_SUBJECT = "assistant:self";
+const SHARED_SUBJECT = "shared:project";
+
 const shelf = new NuggetShelf();
 shelf.loadAll();
 
-function shelfRemember(nuggetName: string, key: string, value: string): void {
+function normalizeScope(scope?: string): MemoryScopeParam {
+	if (scope === "self" || scope === "shared" || scope === "all") return scope;
+	return "user";
+}
+
+function scopePrefix(scope: MemoryScopeParam): string {
+	if (scope === "self") return "self";
+	if (scope === "shared") return "shared";
+	return "user";
+}
+
+function stripScopePrefix(key: string): string {
+	return key.replace(/^(user|self|shared|project):/i, "");
+}
+
+function inferTypeFromKey(key: string): string {
+	const lower = key.toLowerCase();
+	if (lower.includes("pref:")) return "preference";
+	if (lower.includes("learn")) return "reflection";
+	return "fact";
+}
+
+function buildScopedKey(scope: MemoryScopeParam, key: string): string {
+	if (/^(user|self|shared|project):/i.test(key)) return key;
+	return `${scopePrefix(scope)}:${key}`;
+}
+
+function noteMetaForScope(scope: MemoryScopeParam, type?: string, source?: string, stability?: string) {
+	const normalizedScope = normalizeScope(scope);
+	return {
+		subject:
+			normalizedScope === "self"
+				? SELF_SUBJECT
+				: normalizedScope === "shared"
+					? SHARED_SUBJECT
+					: USER_SUBJECT,
+		scope: normalizedScope === "shared" ? "shared" : normalizedScope,
+		type: (type as any) || (normalizedScope === "self" ? "self_model" : "fact"),
+		source: (source as any) || (normalizedScope === "self" ? "agent_reflection" : "explicit_user"),
+		confidence: source === "inferred" ? 0.6 : normalizedScope === "self" ? 0.75 : 0.95,
+		stability: (stability as any) || "durable",
+	};
+}
+
+function shelfRemember(
+	nuggetName: string,
+	key: string,
+	value: string,
+	scope: MemoryScopeParam = "user",
+	type?: string,
+	source?: string,
+	stability?: string,
+): void {
 	const nugget = shelf.getOrCreate(nuggetName);
-	nugget.remember(key, value);
+	nugget.remember(buildScopedKey(scope, key), value, {
+		...noteMetaForScope(scope, type || inferTypeFromKey(key), source, stability),
+	});
 }
 
 function shelfRecall(query: string, nuggetName?: string, sessionId = ""): {
@@ -77,12 +138,42 @@ function shelfFacts(nuggetName: string): Fact[] {
 	}
 }
 
-function formatNoteMatches(query: string): string {
-	const matches = shelf.searchNotes(query, "memory", 5);
+function formatNoteMatches(query: string, scope: MemoryScopeParam = "all"): string {
+	const matches = shelf.searchNotes(
+		query,
+		MEMORY_NUGGET,
+		5,
+		scope === "all" ? undefined : { scope: normalizeScope(scope) as any },
+	);
 	if (matches.length === 0) return `No notes found for: ${query}`;
 	return matches
-		.map((match) => `- [${match.note.id}] ${match.note.title}: ${match.note.content} [score=${match.score.toFixed(3)}]`)
+		.map((match) => `- [${match.note.id}] ${match.note.title}: ${match.note.content} [scope=${match.note.scope}, score=${match.score.toFixed(3)}]`)
 		.join("\n");
+}
+
+function groupFacts(allFacts: Fact[]) {
+	return {
+		self: allFacts.filter((f) => f.key.startsWith("self:")),
+		user: allFacts.filter((f) => f.key.startsWith("user:")),
+		shared: allFacts.filter((f) => f.key.startsWith("shared:") || f.key.startsWith("project:") || f.key.startsWith("_")),
+	};
+}
+
+function topNotes(scope: Exclude<MemoryScopeParam, "all">): Array<{ title: string; content: string; type: string }> {
+	try {
+		return shelf
+			.listNotes(MEMORY_NUGGET, { scope: scope as any })
+			.filter((note) => !note.hidden && note.stability === "durable")
+			.sort((a, b) => (b.hits - a.hits) || b.updatedAt.localeCompare(a.updatedAt))
+			.slice(0, 4)
+			.map((note) => ({
+				title: note.title,
+				content: note.content,
+				type: note.type,
+			}));
+	} catch {
+		return [];
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -127,43 +218,30 @@ function extractPreference(text: string): { key: string; value: string } | null 
 // ---------------------------------------------------------------------------
 
 function buildInjection(allFacts: Fact[]): string {
-	if (allFacts.length === 0) return "";
-
-	const preferences = allFacts.filter((f) => f.key.startsWith("pref:"));
-	const learnings = allFacts.filter((f) => f.key.startsWith("learn"));
-	const files = allFacts.filter((f) => f.key.startsWith("file:") || f.key.startsWith("edited:"));
-	const other = allFacts.filter(
-		(f) =>
-			!f.key.startsWith("pref:") &&
-			!f.key.startsWith("learn") &&
-			!f.key.startsWith("file:") &&
-			!f.key.startsWith("edited:") &&
-			!f.key.startsWith("_"),
-	);
+	const hasAnyNotes = topNotes("self").length > 0 || topNotes("user").length > 0 || topNotes("shared").length > 0;
+	if (allFacts.length === 0 && !hasAnyNotes) return "";
 
 	let injection = "\n\n## Nuggets — Persistent Memory\n";
+	const grouped = groupFacts(allFacts);
+	const sections: Array<{
+		title: string;
+		facts: Fact[];
+		notes: Array<{ title: string; content: string; type: string }>;
+	}> = [
+		{ title: "Assistant Self", facts: grouped.self, notes: topNotes("self") },
+		{ title: "User Memory", facts: grouped.user, notes: topNotes("user") },
+		{ title: "Shared Context", facts: grouped.shared, notes: topNotes("shared") },
+	];
 
-	if (preferences.length) {
-		injection += "\n### Preferences\n";
-		injection += preferences.map((f) => `- ${f.key.replace(/^pref:/, "")}: ${f.value}`).join("\n");
-	}
-
-	if (learnings.length) {
-		injection += "\n### Learnings\n";
-		injection += learnings.map((f) => `- ${f.key.replace(/^learn:?/, "")}: ${f.value}`).join("\n");
-	}
-
-	if (files.length) {
-		injection += "\n### Active Files\n";
-		injection += files
-			.slice(-10)
-			.map((f) => `- ${f.value}`)
-			.join("\n");
-	}
-
-	if (other.length) {
-		injection += "\n### Facts\n";
-		injection += other.map((f) => `- ${f.key}: ${f.value}`).join("\n");
+	for (const section of sections) {
+		if (section.facts.length === 0 && section.notes.length === 0) continue;
+		injection += `\n### ${section.title}\n`;
+		for (const fact of section.facts.slice(-8)) {
+			injection += `- ${stripScopePrefix(fact.key)}: ${fact.value}\n`;
+		}
+		for (const note of section.notes) {
+			injection += `- note (${note.type}) ${stripScopePrefix(note.title)}: ${note.content}\n`;
+		}
 	}
 
 	return injection;
@@ -178,12 +256,16 @@ const NuggetsParams = Type.Object({
 	key: Type.Optional(Type.String({ description: "Fact key (for remember/forget)" })),
 	value: Type.Optional(Type.String({ description: "Fact value (for remember)" })),
 	query: Type.Optional(Type.String({ description: "Search query (for recall)" })),
+	scope: Type.Optional(Type.String({ description: "Memory scope: user, self, shared, or all" })),
 });
 
 const CreateNoteParams = Type.Object({
 	title: Type.String({ description: "Short note title" }),
 	content: Type.String({ description: "Note body" }),
 	tags: Type.Optional(Type.Array(Type.String(), { description: "Optional note tags" })),
+	scope: Type.Optional(Type.String({ description: "Memory scope: user, self, or shared" })),
+	note_type: Type.Optional(Type.String({ description: "Optional note type, such as reflection, self_model, preference, or project" })),
+	stability: Type.Optional(Type.String({ description: "temporary or durable" })),
 });
 
 const AddLinkParams = Type.Object({
@@ -197,10 +279,13 @@ const EditNoteParams = Type.Object({
 	newContent: Type.String({ description: "Replacement content" }),
 	title: Type.Optional(Type.String({ description: "Optional new title" })),
 	tags: Type.Optional(Type.Array(Type.String(), { description: "Optional replacement tags" })),
+	note_type: Type.Optional(Type.String({ description: "Optional replacement note type" })),
+	stability: Type.Optional(Type.String({ description: "temporary or durable" })),
 });
 
 const SearchNotesParams = Type.Object({
 	query: Type.String({ description: "What to search for in the note graph" }),
+	scope: Type.Optional(Type.String({ description: "Memory scope: user, self, shared, or all" })),
 });
 
 export default function (pi: ExtensionAPI) {
@@ -234,7 +319,7 @@ export default function (pi: ExtensionAPI) {
 		reconstructState(ctx);
 
 		// Hydrate from shelf (cross-session facts)
-		const shelfFactsList = shelfFacts("memory");
+		const shelfFactsList = shelfFacts(MEMORY_NUGGET);
 		for (const f of shelfFactsList) {
 			if (!facts.has(f.key)) {
 				facts.set(f.key, f.value);
@@ -277,11 +362,13 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					facts.set(params.key, params.value);
-					shelfRemember("memory", params.key, params.value);
+					const scope = normalizeScope(params.scope);
+					const scopedKey = buildScopedKey(scope, params.key);
+					facts.set(scopedKey, params.value);
+					shelfRemember(MEMORY_NUGGET, params.key, params.value, scope);
 
 					return {
-						content: [{ type: "text", text: `Remembered: ${params.key} = ${params.value}` }],
+						content: [{ type: "text", text: `Remembered (${scope}): ${params.key} = ${params.value}` }],
 						details: { action: "remember", facts: factsToRecord() } as NuggetsDetails,
 					};
 				}
@@ -296,8 +383,10 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
+					const scope = normalizeScope(params.scope || "all");
+
 					// FHRR-backed recall via shelf
-					const result = shelfRecall(query);
+					const result = shelfRecall(scope === "all" ? query : buildScopedKey(scope, query), MEMORY_NUGGET);
 					if (result.found && result.answer) {
 						return {
 							content: [
@@ -310,7 +399,7 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					const noteResults = formatNoteMatches(query);
+					const noteResults = formatNoteMatches(query, scope);
 					if (!noteResults.startsWith("No notes found")) {
 						return {
 							content: [{ type: "text", text: noteResults }],
@@ -321,7 +410,9 @@ export default function (pi: ExtensionAPI) {
 					// Fallback: search in-memory facts
 					const queryLower = query.toLowerCase();
 					const matches = [...facts.entries()].filter(
-						([k, v]) => k.toLowerCase().includes(queryLower) || v.toLowerCase().includes(queryLower),
+						([k, v]) =>
+							(scope === "all" || k.startsWith(`${scopePrefix(scope)}:`)) &&
+							(k.toLowerCase().includes(queryLower) || v.toLowerCase().includes(queryLower)),
 					);
 
 					if (matches.length === 0) {
@@ -331,7 +422,7 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					const text = matches.map(([k, v]) => `- ${k}: ${v}`).join("\n");
+					const text = matches.map(([k, v]) => `- ${stripScopePrefix(k)}: ${v}`).join("\n");
 					return {
 						content: [{ type: "text", text }],
 						details: { action: "recall", facts: factsToRecord() } as NuggetsDetails,
@@ -347,17 +438,22 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					const existed = facts.delete(params.key);
-					shelfForget("memory", params.key);
+					const scope = normalizeScope(params.scope);
+					const scopedKey = buildScopedKey(scope, params.key);
+					const existed = facts.delete(scopedKey);
+					shelfForget(MEMORY_NUGGET, scopedKey);
 
 					return {
-						content: [{ type: "text", text: existed ? `Forgot: ${params.key}` : `Key not found: ${params.key}` }],
+						content: [{ type: "text", text: existed ? `Forgot (${scope}): ${params.key}` : `Key not found: ${params.key}` }],
 						details: { action: "forget", facts: factsToRecord() } as NuggetsDetails,
 					};
 				}
 
 				case "list": {
-					const allFacts = factsToList();
+					const scope = normalizeScope(params.scope || "all");
+					const allFacts = factsToList().filter((fact) =>
+						scope === "all" ? true : fact.key.startsWith(`${scopePrefix(scope)}:`),
+					);
 					if (allFacts.length === 0) {
 						return {
 							content: [{ type: "text", text: "No facts stored" }],
@@ -365,9 +461,9 @@ export default function (pi: ExtensionAPI) {
 						};
 					}
 
-					const text = allFacts.map((f) => `- ${f.key}: ${f.value}`).join("\n");
+					const text = allFacts.map((f) => `- ${stripScopePrefix(f.key)}: ${f.value}`).join("\n");
 					return {
-						content: [{ type: "text", text: `${allFacts.length} facts:\n${text}` }],
+						content: [{ type: "text", text: `${allFacts.length} facts${scope === "all" ? "" : ` in ${scope}`}:\n${text}` }],
 						details: { action: "list", facts: factsToRecord() } as NuggetsDetails,
 					};
 				}
@@ -441,9 +537,16 @@ export default function (pi: ExtensionAPI) {
 		parameters: CreateNoteParams,
 
 		async execute(_toolCallId, params) {
-			const note = shelf.createNote("memory", params.title, params.content, params.tags ?? []);
+			const scope = normalizeScope(params.scope);
+			const note = shelf.createNote(
+				MEMORY_NUGGET,
+				buildScopedKey(scope, params.title),
+				params.content,
+				params.tags ?? [],
+				noteMetaForScope(scope, params.note_type || (scope === "self" ? "self_model" : "note"), scope === "self" ? "agent_reflection" : "explicit_user", params.stability),
+			);
 			return {
-				content: [{ type: "text", text: `Created note [${note.id}] ${note.title}` }],
+				content: [{ type: "text", text: `Created ${scope} note [${note.id}] ${stripScopePrefix(note.title)}` }],
 				details: { action: "create" } as NoteToolDetails,
 			};
 		},
@@ -457,7 +560,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: AddLinkParams,
 
 		async execute(_toolCallId, params) {
-			const linked = shelf.addLink("memory", params.note1, params.note2, params.reason);
+			const linked = shelf.addLink(MEMORY_NUGGET, params.note1, params.note2, params.reason);
 			if (!linked) {
 				return {
 					content: [{ type: "text", text: "Could not link notes. Use note ids or exact titles." }],
@@ -480,9 +583,15 @@ export default function (pi: ExtensionAPI) {
 		parameters: EditNoteParams,
 
 		async execute(_toolCallId, params) {
-			const updated = shelf.editNote("memory", params.noteId, params.newContent, {
+			const updated = shelf.editNote(MEMORY_NUGGET, params.noteId, params.newContent, {
 				title: params.title,
 				tags: params.tags,
+				noteMeta: params.note_type || params.stability
+					? {
+						type: params.note_type as any,
+						stability: params.stability as any,
+					}
+					: undefined,
 			});
 			if (!updated) {
 				return {
@@ -506,8 +615,9 @@ export default function (pi: ExtensionAPI) {
 		parameters: SearchNotesParams,
 
 		async execute(_toolCallId, params) {
+			const scope = normalizeScope(params.scope || "all");
 			return {
-				content: [{ type: "text", text: formatNoteMatches(params.query) }],
+				content: [{ type: "text", text: formatNoteMatches(params.query, scope) }],
 				details: { action: "search" } as NoteToolDetails,
 			};
 		},
@@ -539,8 +649,6 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("before_agent_start", async (event, _ctx) => {
 		const allFacts = factsToList();
-		if (allFacts.length === 0) return;
-
 		const injection = buildInjection(allFacts);
 		if (!injection) return;
 
@@ -560,10 +668,11 @@ export default function (pi: ExtensionAPI) {
 			const basename = filePath.split("/").pop() || filePath;
 
 			if (event.toolName === "read") {
-				facts.set(`file:${basename}`, filePath);
+				facts.set(`shared:file:${basename}`, filePath);
+				shelfRemember(MEMORY_NUGGET, `file:${basename}`, filePath, "shared", "project", "tool_observation");
 			} else if (event.toolName === "edit" || event.toolName === "write") {
-				facts.set(`edited:${basename}`, filePath);
-				shelfRemember("memory", `edited:${basename}`, filePath);
+				facts.set(`shared:edited:${basename}`, filePath);
+				shelfRemember(MEMORY_NUGGET, `edited:${basename}`, filePath, "shared", "project", "tool_observation");
 			}
 		}
 
@@ -581,8 +690,9 @@ export default function (pi: ExtensionAPI) {
 
 		const pref = extractPreference(event.text);
 		if (pref) {
-			facts.set(pref.key, pref.value);
-			shelfRemember("memory", pref.key, pref.value);
+			const scopedKey = buildScopedKey("user", pref.key);
+			facts.set(scopedKey, pref.value);
+			shelfRemember(MEMORY_NUGGET, pref.key, pref.value, "user", "preference", "explicit_user");
 		}
 
 		return { action: "continue" as const };
@@ -611,8 +721,8 @@ export default function (pi: ExtensionAPI) {
 
 		if (userMessages.length > 0) {
 			const taskSummary = userMessages.slice(-3).join(" | ").slice(0, 200);
-			facts.set("_task", taskSummary);
-			shelfRemember("memory", "_task", taskSummary);
+			facts.set("shared:_task", taskSummary);
+			shelfRemember(MEMORY_NUGGET, "_task", taskSummary, "shared", "project", "inferred", "temporary");
 		}
 
 		const toolCalls = messagesToSummarize
@@ -630,9 +740,9 @@ export default function (pi: ExtensionAPI) {
 				const basename = fp.split("/").pop() || fp;
 				const toolName = tc.name || "";
 				if (["edit", "write"].includes(toolName)) {
-					facts.set(`edited:${basename}`, fp);
+					facts.set(`shared:edited:${basename}`, fp);
 				} else if (toolName === "read") {
-					facts.set(`file:${basename}`, fp);
+					facts.set(`shared:file:${basename}`, fp);
 				}
 			}
 		}
@@ -694,50 +804,34 @@ class NuggetsListComponent {
 		if (this.facts.length === 0) {
 			lines.push(truncateToWidth(`  ${th.fg("dim", "No facts stored. Ask the agent to remember something!")}`, width));
 		} else {
-			const prefs = this.facts.filter((f) => f.key.startsWith("pref:"));
-			const learns = this.facts.filter((f) => f.key.startsWith("learn"));
-			const files = this.facts.filter((f) => f.key.startsWith("file:") || f.key.startsWith("edited:"));
-			const other = this.facts.filter(
-				(f) =>
-					!f.key.startsWith("pref:") &&
-					!f.key.startsWith("learn") &&
-					!f.key.startsWith("file:") &&
-					!f.key.startsWith("edited:") &&
-					!f.key.startsWith("_"),
-			);
+			const selfFacts = this.facts.filter((f) => f.key.startsWith("self:"));
+			const userFacts = this.facts.filter((f) => f.key.startsWith("user:"));
+			const sharedFacts = this.facts.filter((f) => f.key.startsWith("shared:") || f.key.startsWith("project:") || f.key.startsWith("_"));
 
 			lines.push(truncateToWidth(`  ${th.fg("muted", `${this.facts.length} facts total`)}`, width));
 			lines.push("");
 
-			if (prefs.length) {
-				lines.push(truncateToWidth(`  ${th.fg("accent", "Preferences")}`, width));
-				for (const f of prefs) {
-					lines.push(truncateToWidth(`    ${th.fg("dim", f.key.replace(/^pref:/, ""))}: ${th.fg("text", f.value)}`, width));
+			if (selfFacts.length) {
+				lines.push(truncateToWidth(`  ${th.fg("accent", "Assistant Self")}`, width));
+				for (const f of selfFacts) {
+					lines.push(truncateToWidth(`    ${th.fg("dim", stripScopePrefix(f.key))}: ${th.fg("text", f.value)}`, width));
 				}
 				lines.push("");
 			}
 
-			if (learns.length) {
-				lines.push(truncateToWidth(`  ${th.fg("accent", "Learnings")}`, width));
-				for (const f of learns) {
-					lines.push(truncateToWidth(`    ${th.fg("dim", f.key.replace(/^learn:?/, ""))}: ${th.fg("text", f.value)}`, width));
+			if (userFacts.length) {
+				lines.push(truncateToWidth(`  ${th.fg("accent", "User Memory")}`, width));
+				for (const f of userFacts) {
+					lines.push(truncateToWidth(`    ${th.fg("dim", stripScopePrefix(f.key))}: ${th.fg("text", f.value)}`, width));
 				}
 				lines.push("");
 			}
 
-			if (files.length) {
-				lines.push(truncateToWidth(`  ${th.fg("accent", "Files")}`, width));
-				for (const f of files.slice(-10)) {
-					const icon = f.key.startsWith("edited:") ? th.fg("warning", "\u270e") : th.fg("dim", "\u25cb");
+			if (sharedFacts.length) {
+				lines.push(truncateToWidth(`  ${th.fg("accent", "Shared Context")}`, width));
+				for (const f of sharedFacts.slice(-10)) {
+					const icon = f.key.includes("edited:") ? th.fg("warning", "\u270e") : th.fg("dim", "\u25cb");
 					lines.push(truncateToWidth(`    ${icon} ${th.fg("text", f.value)}`, width));
-				}
-				lines.push("");
-			}
-
-			if (other.length) {
-				lines.push(truncateToWidth(`  ${th.fg("accent", "Facts")}`, width));
-				for (const f of other) {
-					lines.push(truncateToWidth(`    ${th.fg("dim", f.key)}: ${th.fg("text", f.value)}`, width));
 				}
 				lines.push("");
 			}

@@ -4,7 +4,12 @@
 
 import { existsSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import type { MemoryNote, SearchNotesResult } from "./graph.js";
+import type {
+  GraphNoteMetaInput,
+  MemoryNote,
+  NoteFilterOptions,
+  SearchNotesResult,
+} from "./graph.js";
 import { Nugget, DEFAULT_SAVE_DIR } from "./memory.js";
 import { reflectAndCleanMemory as reflectNuggetMemory, type ReflectionResult } from "./rewrite.js";
 
@@ -62,8 +67,8 @@ export class NuggetShelf {
     return [...this._nuggets.values()].map((nugget) => nugget.status());
   }
 
-  remember(nuggetName: string, key: string, value: string): void {
-    this.getOrCreate(nuggetName).remember(key, value);
+  remember(nuggetName: string, key: string, value: string, noteMeta?: GraphNoteMetaInput): void {
+    this.getOrCreate(nuggetName).remember(key, value, noteMeta);
   }
 
   recall(
@@ -99,15 +104,27 @@ export class NuggetShelf {
     return this.get(nuggetName).forget(key);
   }
 
-  createNote(nuggetName: string, title: string, content: string, tags: string[] = []): MemoryNote {
-    return this.getOrCreate(nuggetName).createNote(title, content, tags);
+  createNote(
+    nuggetName: string,
+    title: string,
+    content: string,
+    tags: string[] = [],
+    meta?: GraphNoteMetaInput,
+  ): MemoryNote {
+    return this.getOrCreate(nuggetName).createNote(title, content, tags, meta);
   }
 
   editNote(
     nuggetName: string,
     noteId: string,
     newContent: string,
-    updates?: { tags?: string[]; title?: string; hidden?: boolean; rewrittenAt?: string },
+    updates?: {
+      tags?: string[];
+      title?: string;
+      hidden?: boolean;
+      rewrittenAt?: string;
+      noteMeta?: GraphNoteMetaInput;
+    },
   ): MemoryNote | null {
     return this.get(nuggetName).editNote(noteId, newContent, updates);
   }
@@ -116,23 +133,28 @@ export class NuggetShelf {
     return this.get(nuggetName).addLink(note1, note2, reason);
   }
 
-  searchNotes(query: string, nuggetName?: string, limit = 5): Array<SearchNotesResult & { nugget_name: string }> {
+  searchNotes(
+    query: string,
+    nuggetName?: string,
+    limit = 5,
+    opts?: NoteFilterOptions,
+  ): Array<SearchNotesResult & { nugget_name: string }> {
     if (nuggetName) {
       return this.get(nuggetName)
-        .searchNotes(query, limit)
+        .searchNotes(query, limit, opts)
         .map((result) => ({ ...result, nugget_name: nuggetName }));
     }
 
     const results: Array<SearchNotesResult & { nugget_name: string }> = [];
     for (const [name, nugget] of this._nuggets) {
-      for (const result of nugget.searchNotes(query, limit)) {
+      for (const result of nugget.searchNotes(query, limit, opts)) {
         results.push({ ...result, nugget_name: name });
       }
     }
     return results.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
-  listNotes(nuggetName?: string, opts?: { includeHidden?: boolean }): Array<MemoryNote & { nugget_name: string }> {
+  listNotes(nuggetName?: string, opts?: NoteFilterOptions): Array<MemoryNote & { nugget_name: string }> {
     if (nuggetName) {
       return this.get(nuggetName)
         .listNotes(opts)

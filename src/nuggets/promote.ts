@@ -82,6 +82,9 @@ function renderMemoryMd(sections: Sections): string {
 }
 
 function sectionForNote(note: MemoryNote, fallback: string): string {
+  if (note.subject === "assistant:self") return "assistant-self";
+  if (note.subject.startsWith("user:")) return "user";
+  if (note.scope === "shared" || note.scope === "project") return "shared-context";
   if (note.tags.includes("preferences")) return "preferences";
   if (note.tags.includes("learnings")) return "learnings";
   return fallback;

@@ -7,7 +7,7 @@ import {
   splitMessage,
   type OutboundMessage,
 } from "./messages.js";
-import type { IncomingMessage } from "./progress.js";
+import type { IncomingMessage } from "./incoming-message.js";
 
 const log = pino({ name: "telegram" });
 const TG_MAX_LENGTH = 4000;

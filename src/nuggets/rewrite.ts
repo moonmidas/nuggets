@@ -87,12 +87,15 @@ function jaccard(a: string[], b: string[]): number {
 function deriveTags(note: MemoryNote): string[] {
   const existing = note.tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean);
   const tokens = tokenize(`${note.title} ${note.content}`);
-  const extra: string[] = [];
+  const extra: string[] = [`scope:${note.scope}`, `type:${note.type}`];
 
   if (note.kind === "fact") extra.push("fact");
   if (note.title.toLowerCase().startsWith("pref:")) extra.push("preferences");
   if (note.title.toLowerCase().startsWith("learn")) extra.push("learnings");
   if (note.content.includes("/") || note.content.includes(".")) extra.push("files");
+  if (note.scope === "self") extra.push("assistant-self");
+  if (note.scope === "user") extra.push("user-memory");
+  if (note.scope === "shared" || note.scope === "project") extra.push("shared-context");
 
   for (const token of tokens) {
     if (token.length < 4) continue;
@@ -108,6 +111,7 @@ function isLowValue(note: MemoryNote): boolean {
   if (!content) return true;
   if (content.length <= 2 && note.hits === 0) return true;
   if (/^(tmp|temp|scratch)/i.test(note.title) && note.hits === 0) return true;
+  if (note.scope === "self" && note.stability === "durable") return false;
   return false;
 }
 
@@ -197,6 +201,7 @@ export function reflectAndCleanMemory(
         tokenize(`${a.title} ${a.content}`),
         tokenize(`${b.title} ${b.content}`),
       );
+      if (a.subject !== b.subject || a.scope !== b.scope || a.type !== b.type) continue;
       if (score < 0.9) continue;
 
       const winner = a.content.length >= b.content.length ? a : b;
@@ -228,6 +233,15 @@ export function reflectAndCleanMemory(
 
     for (const other of refreshed) {
       if (other.id === note.id || other.nugget_name !== note.nugget_name || other.hidden) continue;
+      if (
+        other.subject !== note.subject &&
+        note.scope !== "shared" &&
+        other.scope !== "shared" &&
+        note.scope !== "project" &&
+        other.scope !== "project"
+      ) {
+        continue;
+      }
       const otherTokens = tokenize(`${other.title} ${other.content}`);
       const overlap = uniq(baseTokens.filter((token) => otherTokens.includes(token)));
       if (overlap.length < 2) continue;

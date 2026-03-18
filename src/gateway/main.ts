@@ -5,6 +5,7 @@ import {
   SESSIONS_DIR,
   AUTH_DIR,
   ALLOWLIST,
+  ATTACHMENTS_DIR,
   DISCORD_BOT_TOKEN,
   GATEWAY_DIR,
   TELEGRAM_BOT_TOKEN,
@@ -24,7 +25,7 @@ import { EventQueue } from "./event-queue.js";
 import { CronScheduler } from "./cron.js";
 import { HeartbeatManager } from "./heartbeat.js";
 import type { SendFn } from "./messages.js";
-import type { IncomingMessage } from "./progress.js";
+import type { IncomingMessage } from "./incoming-message.js";
 
 const log = pino({ name: "gateway" });
 
@@ -34,6 +35,7 @@ async function main() {
   // Ensure runtime dirs exist
   mkdirSync(SESSIONS_DIR, { recursive: true });
   mkdirSync(AUTH_DIR, { recursive: true });
+  mkdirSync(ATTACHMENTS_DIR, { recursive: true });
   mkdirSync(`${GATEWAY_DIR}/cron`, { recursive: true });
 
   // Initialize proactive system

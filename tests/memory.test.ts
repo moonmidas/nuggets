@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Nugget } from "../src/nuggets/memory.js";
@@ -170,5 +170,162 @@ describe("Nugget", () => {
     expect(updated?.content).toBe("milk\nbread\neggs");
     expect(updated?.tags).toContain("shopping");
     expect(n.searchNotes("eggs")[0].note.id).toBe(note.id);
+  });
+
+  it("infers self/user/shared metadata from scoped fact keys", () => {
+    const n = new Nugget({ name: "graph", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
+
+    n.remember("self:name", "astra");
+    n.remember("user:tone", "playful");
+    n.remember("shared:project", "nuggets");
+
+    const selfNotes = n.listNotes({ scope: "self" });
+    const userNotes = n.listNotes({ scope: "user" });
+    const sharedNotes = n.listNotes({ scope: "shared" });
+
+    expect(selfNotes).toHaveLength(1);
+    expect(selfNotes[0].subject).toBe("assistant:self");
+    expect(selfNotes[0].type).toBe("self_model");
+
+    expect(userNotes).toHaveLength(1);
+    expect(userNotes[0].subject).toBe("user:primary");
+    expect(userNotes[0].type).toBe("fact");
+
+    expect(sharedNotes).toHaveLength(1);
+    expect(sharedNotes[0].subject).toBe("shared:project");
+  });
+
+  it("filters note search by memory scope", () => {
+    const n = new Nugget({ name: "graph", D: 512, banks: 2, autoSave: false, saveDir: tmpDir });
+
+    n.createNote("self:voice", "casual lowercase guidance", [], {
+      scope: "self",
+      subject: "assistant:self",
+      type: "self_model",
+      source: "agent_reflection",
+    });
+    n.createNote("user:voice", "prefers playful direct explanations", [], {
+      scope: "user",
+      subject: "user:primary",
+      type: "preference",
+      source: "explicit_user",
+    });
+
+    const selfMatches = n.searchNotes("voice", 10, { scope: "self" });
+    const userMatches = n.searchNotes("voice", 10, { scope: "user" });
+
+    expect(selfMatches).toHaveLength(1);
+    expect(selfMatches[0].note.scope).toBe("self");
+    expect(userMatches).toHaveLength(1);
+    expect(userMatches[0].note.scope).toBe("user");
+  });
+
+  it("migrates legacy unscoped fact keys on load", () => {
+    const nuggetPath = join(tmpDir, "memory.nugget.json");
+    writeFileSync(
+      nuggetPath,
+      JSON.stringify({
+        version: 4,
+        name: "memory",
+        D: 512,
+        banks: 2,
+        ensembles: 1,
+        max_facts: 0,
+        facts: [
+          { key: "user_name", value: "Esteban", hits: 0, last_hit_session: "" },
+          { key: "assistant_name", value: "Astra", hits: 0, last_hit_session: "" },
+          { key: "server_features", value: "dynamic reaction system", hits: 0, last_hit_session: "" },
+        ],
+        config: { sharpen_p: 1, corvacs_a: 0, temp_T: 0.9, orth_iters: 1 },
+      }),
+    );
+
+    const loaded = Nugget.load(nuggetPath, { autoSave: false });
+    expect(loaded.facts().map((fact) => fact.key).sort()).toEqual([
+      "self:assistant_name",
+      "shared:server_features",
+      "user:user_name",
+    ]);
+  });
+
+  it("reclassifies legacy graph notes away from shared when possible", () => {
+    const nuggetPath = join(tmpDir, "memory.nugget.json");
+    writeFileSync(
+      nuggetPath,
+      JSON.stringify({
+        version: 4,
+        name: "memory",
+        D: 512,
+        banks: 2,
+        ensembles: 1,
+        max_facts: 0,
+        facts: [],
+        config: { sharpen_p: 1, corvacs_a: 0, temp_T: 0.9, orth_iters: 1 },
+      }),
+    );
+
+    const graphDir = join(tmpDir, "graph");
+    mkdirSync(graphDir, { recursive: true });
+    writeFileSync(
+      join(graphDir, "graph.json"),
+      JSON.stringify({
+        version: 2,
+        notes: [
+          {
+            id: "fact-memory-user",
+            nuggetName: "memory",
+            title: "user_name",
+            content: "Esteban",
+            tags: ["memory"],
+            links: [],
+            vector: { seed: 0, basis: [] },
+            hidden: false,
+            kind: "fact",
+            sourceKey: "user_name",
+            hits: 0,
+            lastHitSession: "",
+            createdAt: "2026-03-17T00:00:00.000Z",
+            updatedAt: "2026-03-17T00:00:00.000Z",
+            lastAccessedAt: "2026-03-17T00:00:00.000Z",
+            subject: "shared:project",
+            scope: "shared",
+            type: "fact",
+            source: "explicit_user",
+            confidence: 0.9,
+            stability: "durable",
+          },
+          {
+            id: "fact-memory-self",
+            nuggetName: "memory",
+            title: "assistant_name",
+            content: "Astra",
+            tags: ["memory"],
+            links: [],
+            vector: { seed: 0, basis: [] },
+            hidden: false,
+            kind: "fact",
+            sourceKey: "assistant_name",
+            hits: 0,
+            lastHitSession: "",
+            createdAt: "2026-03-17T00:00:00.000Z",
+            updatedAt: "2026-03-17T00:00:00.000Z",
+            lastAccessedAt: "2026-03-17T00:00:00.000Z",
+            subject: "shared:project",
+            scope: "shared",
+            type: "fact",
+            source: "explicit_user",
+            confidence: 0.9,
+            stability: "durable",
+          },
+        ],
+      }),
+    );
+
+    const loaded = Nugget.load(nuggetPath, { autoSave: false });
+    const notes = loaded.listNotes({ includeHidden: true }).sort((a, b) => a.title.localeCompare(b.title));
+
+    expect(notes.map((note) => note.scope)).toEqual(["self", "user"]);
+    expect(notes.map((note) => note.subject)).toEqual(["assistant:self", "user:primary"]);
+    expect(notes.map((note) => note.title)).toEqual(["self:assistant_name", "user:user_name"]);
   });
 });

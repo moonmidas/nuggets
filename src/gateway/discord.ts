@@ -7,12 +7,14 @@ import {
   isAllowedDiscordUser,
 } from "./config.js";
 import { discordConversationId, parseDiscordConversationId } from "./conversation-id.js";
+import { buildDiscordInboundContext } from "./discord-inbound.js";
+import type { IncomingMessage } from "./incoming-message.js";
 import {
   normalizeAttachmentPaths,
   splitMessage,
   type OutboundMessage,
 } from "./messages.js";
-import { ProgressController, type IncomingMessage, type ProgressTransport } from "./progress.js";
+import { ProgressController, type ProgressTransport } from "./progress.js";
 import { DiscordRestClient } from "./discord-rest.js";
 
 const log = pino({ name: "discord" });
@@ -261,18 +263,24 @@ async function handleIncomingMessage(
     return;
   }
 
+  const conversationId = discordConversationId(channelId);
+  const inbound = await buildDiscordInboundContext({
+    message,
+    conversationId,
+    api,
+  });
   const mentioned = Array.isArray(message?.mentions)
     ? message.mentions.some((entry: any) => String(entry?.id || "") === botUserId)
     : false;
+  const repliedToBot = inbound.replyTo?.authorId === botUserId;
 
-  if (!isDm && DISCORD_REQUIRE_MENTION && !mentioned) {
+  if (!isDm && DISCORD_REQUIRE_MENTION && !mentioned && !repliedToBot) {
     return;
   }
 
   const cleaned = isDm ? content.trim() : stripBotMentions(content, botUserId);
-  if (!cleaned) return;
+  if (!cleaned && inbound.attachments.length === 0 && !inbound.replyTo) return;
 
-  const conversationId = discordConversationId(channelId);
   const progress = createDiscordProgress(api, channelId, String(message?.id || ""));
   log.info(
     {
@@ -281,13 +289,21 @@ async function handleIncomingMessage(
       guildId: message?.guild_id || null,
       isDm,
       text: cleaned.slice(0, 80),
+      attachmentCount: inbound.attachments.length,
+      replyMessageId: inbound.replyTo?.messageId || null,
     },
     "Incoming Discord message",
   );
 
   try {
     await progress.start();
-    await onMessage({ conversationId, text: cleaned, progress });
+    await onMessage({
+      conversationId,
+      text: cleaned,
+      attachments: inbound.attachments,
+      replyTo: inbound.replyTo,
+      progress,
+    });
   } catch (err) {
     await progress.fail("Hit a problem.");
     await progress.dispose();

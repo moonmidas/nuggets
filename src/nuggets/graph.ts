@@ -16,6 +16,24 @@ import {
   type ComplexVector,
 } from "./core.js";
 
+export type MemoryScope = "self" | "user" | "shared" | "project" | "session";
+export type MemoryType =
+  | "fact"
+  | "note"
+  | "preference"
+  | "reflection"
+  | "self_model"
+  | "project"
+  | "relationship"
+  | "style";
+export type MemorySource =
+  | "explicit_user"
+  | "agent_reflection"
+  | "tool_observation"
+  | "inferred"
+  | "system";
+export type MemoryStability = "temporary" | "durable";
+
 export interface NoteLink {
   to: string;
   reason: string;
@@ -27,7 +45,16 @@ export interface NoteVectorSpec {
   basis: string[];
 }
 
-export interface MemoryNote {
+export interface NoteMetadata {
+  subject: string;
+  scope: MemoryScope;
+  type: MemoryType;
+  source: MemorySource;
+  confidence: number;
+  stability: MemoryStability;
+}
+
+export interface MemoryNote extends NoteMetadata {
   id: string;
   nuggetName: string;
   title: string;
@@ -52,6 +79,13 @@ interface GraphFile {
   notes: MemoryNote[];
 }
 
+export interface NoteFilterOptions {
+  includeHidden?: boolean;
+  subject?: string;
+  scope?: MemoryScope;
+  type?: MemoryType;
+}
+
 export interface SearchNotesResult {
   note: MemoryNote;
   score: number;
@@ -59,8 +93,55 @@ export interface SearchNotesResult {
   textScore: number;
 }
 
+export interface GraphNoteMetaInput {
+  subject?: string;
+  scope?: MemoryScope;
+  type?: MemoryType;
+  source?: MemorySource;
+  confidence?: number;
+  stability?: MemoryStability;
+}
+
+const SCOPED_KEY_PREFIX = /^(user|self|shared|project|session):/i;
+const SELF_HINTS = [
+  "assistant",
+  "astra",
+  "self",
+  "identity",
+  "persona",
+];
+const USER_HINTS = [
+  "user",
+  "esteban",
+  "friend",
+  "denis",
+  "business",
+  "preference",
+  "likes",
+  "avoid",
+  "products",
+];
+const SHARED_HINTS = [
+  "shared",
+  "server",
+  "project",
+  "workspace",
+  "repo",
+  "memory_system",
+  "system",
+  "status",
+  "reaction",
+  "tool",
+  "command",
+  "cmd",
+  "path",
+  "file",
+  "edited",
+  "task",
+];
+
 function defaultGraph(): GraphFile {
-  return { version: 1, notes: [] };
+  return { version: 3, notes: [] };
 }
 
 function normaliseWhitespace(text: string): string {
@@ -116,8 +197,74 @@ function unique<T>(items: T[]): T[] {
   return [...new Set(items)];
 }
 
+function clampConfidence(confidence: number): number {
+  if (!Number.isFinite(confidence)) return 0.7;
+  return Math.max(0, Math.min(1, confidence));
+}
+
+function hasHint(text: string, hints: string[]): boolean {
+  return hints.some((hint) => text.includes(hint));
+}
+
+export function hasScopedKeyPrefix(key: string): boolean {
+  return SCOPED_KEY_PREFIX.test(key.trim());
+}
+
+export function inferScopeFromLegacyText(
+  key: string,
+  content = "",
+  tags: string[] = [],
+): MemoryScope {
+  const lowerKey = key.trim().toLowerCase();
+  if (lowerKey.startsWith("self:")) return "self";
+  if (lowerKey.startsWith("user:")) return "user";
+  if (lowerKey.startsWith("shared:")) return "shared";
+  if (lowerKey.startsWith("project:")) return "project";
+  if (lowerKey.startsWith("session:")) return "session";
+  if (lowerKey.startsWith("_")) return "shared";
+
+  const text = `${lowerKey} ${content.toLowerCase()} ${tags.join(" ").toLowerCase()}`;
+
+  if (hasHint(lowerKey, ["assistant_name", "assistant_style", "assistant_tone", "assistant_voice"])) {
+    return "self";
+  }
+  if (hasHint(lowerKey, ["user_name", "user_tone", "user_style", "user_voice"])) {
+    return "user";
+  }
+  if (hasHint(text, SHARED_HINTS)) {
+    return lowerKey.includes("project") ? "project" : "shared";
+  }
+  if (hasHint(text, SELF_HINTS)) {
+    return "self";
+  }
+  if (hasHint(text, USER_HINTS)) {
+    return "user";
+  }
+
+  return "user";
+}
+
+export function prefixScopedKey(
+  key: string,
+  content = "",
+  tags: string[] = [],
+): string {
+  const trimmed = key.trim();
+  if (!trimmed) return trimmed;
+  if (hasScopedKeyPrefix(trimmed)) return trimmed;
+  const scope = inferScopeFromLegacyText(trimmed, content, tags);
+  return `${scope}:${trimmed}`;
+}
+
 function scoreTextMatch(note: MemoryNote, query: string): number {
-  const haystack = `${note.title}\n${note.content}\n${note.tags.join(" ")}`.toLowerCase();
+  const haystack = [
+    note.title,
+    note.content,
+    note.tags.join(" "),
+    note.subject,
+    note.scope,
+    note.type,
+  ].join("\n").toLowerCase();
   const q = query.toLowerCase().trim();
   if (!q) return 0;
 
@@ -146,9 +293,11 @@ function cosineFromRows(a: Float64Array, b: Float64Array): number {
 function titleToTags(title: string): string[] {
   const lower = title.toLowerCase();
   const tags: string[] = [];
-  if (lower.startsWith("pref:")) tags.push("preferences");
-  if (lower.startsWith("learn")) tags.push("learnings");
+  if (lower.includes("pref:")) tags.push("preferences");
+  if (lower.includes("learn")) tags.push("learnings");
   if (lower.includes("/") || lower.includes(".")) tags.push("files");
+  if (lower.includes("reflect")) tags.push("reflection");
+  if (lower.includes("style")) tags.push("style");
   return tags;
 }
 
@@ -164,6 +313,134 @@ function dedupeLinks(links: NoteLink[]): NoteLink[] {
   return result;
 }
 
+function inferMetadata(
+  note: Pick<MemoryNote, "kind" | "title" | "content" | "tags" | "sourceKey">,
+): NoteMetadata {
+  const key = (note.sourceKey || note.title).trim().toLowerCase();
+  let subject = "shared:project";
+  let scope = inferScopeFromLegacyText(
+    note.sourceKey || note.title,
+    note.content,
+    note.tags,
+  );
+  if (scope === "self") {
+    subject = "assistant:self";
+  } else if (scope === "user") {
+    subject = "user:primary";
+  } else if (scope === "session") {
+    subject = "session:current";
+  } else {
+    subject = "shared:project";
+  }
+
+  let type: MemoryType = note.kind === "fact" ? "fact" : "note";
+  if (key.includes(":pref:") || key.startsWith("pref:") || note.tags.includes("preferences")) {
+    type = "preference";
+  } else if (key.includes("reflect:") || note.tags.includes("reflection")) {
+    type = "reflection";
+  } else if (scope === "self") {
+    type = key.includes("style") ? "style" : "self_model";
+  } else if (scope === "project" || key.startsWith("project:")) {
+    type = "project";
+  }
+
+  let source: MemorySource = "explicit_user";
+  if (key.includes("file:") || key.includes("edited:")) {
+    source = "tool_observation";
+  } else if (type === "reflection" || type === "self_model" || type === "style") {
+    source = scope === "self" ? "agent_reflection" : "inferred";
+  }
+
+  let stability: MemoryStability = "durable";
+  if (scope === "session") stability = "temporary";
+  if (key.startsWith("_") || key.includes("tmp") || key.includes("scratch")) {
+    stability = "temporary";
+  }
+
+  let confidence = 0.9;
+  if (source === "tool_observation") confidence = 0.98;
+  if (source === "agent_reflection") confidence = 0.75;
+  if (source === "inferred") confidence = 0.6;
+
+  return {
+    subject,
+    scope,
+    type,
+    source,
+    confidence,
+    stability,
+  };
+}
+
+function mergeMetadata(
+  note: Pick<MemoryNote, "kind" | "title" | "content" | "tags" | "sourceKey">,
+  current?: Partial<NoteMetadata>,
+  updates?: GraphNoteMetaInput,
+): NoteMetadata {
+  const inferred = inferMetadata(note);
+  return {
+    subject: updates?.subject ?? current?.subject ?? inferred.subject,
+    scope: updates?.scope ?? current?.scope ?? inferred.scope,
+    type: updates?.type ?? current?.type ?? inferred.type,
+    source: updates?.source ?? current?.source ?? inferred.source,
+    confidence: clampConfidence(updates?.confidence ?? current?.confidence ?? inferred.confidence),
+    stability: updates?.stability ?? current?.stability ?? inferred.stability,
+  };
+}
+
+function matchesFilters(note: MemoryNote, opts?: NoteFilterOptions): boolean {
+  if (!opts) return !note.hidden;
+  if (!opts.includeHidden && note.hidden) return false;
+  if (opts.subject && note.subject !== opts.subject) return false;
+  if (opts.scope && note.scope !== opts.scope) return false;
+  if (opts.type && note.type !== opts.type) return false;
+  return true;
+}
+
+function normalizeGraph(graph: GraphFile): GraphFile {
+  const notes = (graph.notes || []).map((note) => {
+    const legacyUnscoped =
+      graph.version < 3 &&
+      !hasScopedKeyPrefix(note.sourceKey || note.title || "");
+    const migratedTitle =
+      legacyUnscoped && note.kind === "fact"
+        ? prefixScopedKey(note.title || "", note.content, note.tags || [])
+        : note.title?.trim?.() ?? "";
+    const migratedSourceKey =
+      legacyUnscoped && note.kind === "fact" && note.sourceKey
+        ? prefixScopedKey(note.sourceKey, note.content, note.tags || [])
+        : note.sourceKey;
+    const metadata = legacyUnscoped
+      ? mergeMetadata(
+          {
+            ...note,
+            title: migratedTitle,
+            sourceKey: migratedSourceKey,
+          },
+          undefined,
+        )
+      : mergeMetadata(note, note);
+    return {
+      ...note,
+      title: migratedTitle,
+      content: normaliseWhitespace(note.content ?? ""),
+      tags: unique((note.tags || []).map(normalizeTag)).filter(Boolean),
+      links: dedupeLinks(note.links || []),
+      vector: note.vector || { seed: 0, basis: [] },
+      hidden: !!note.hidden,
+      kind: note.kind === "fact" ? "fact" : "note",
+      sourceKey: migratedSourceKey,
+      hits: note.hits ?? 0,
+      lastHitSession: note.lastHitSession ?? "",
+      createdAt: note.createdAt ?? new Date().toISOString(),
+      updatedAt: note.updatedAt ?? note.createdAt ?? new Date().toISOString(),
+      lastAccessedAt: note.lastAccessedAt ?? note.updatedAt ?? note.createdAt ?? new Date().toISOString(),
+      ...metadata,
+    } satisfies MemoryNote;
+  });
+  return { version: 3, notes };
+}
+
 export class NuggetGraph {
   private readonly graphDir: string;
   private readonly graphPath: string;
@@ -177,11 +454,11 @@ export class NuggetGraph {
     this.graphPath = join(this.graphDir, "graph.json");
   }
 
-  listNotes(opts?: { includeHidden?: boolean }): MemoryNote[] {
+  listNotes(opts?: NoteFilterOptions): MemoryNote[] {
     const graph = this.load();
     return graph.notes
       .filter((note) => note.nuggetName === this.nuggetName)
-      .filter((note) => opts?.includeHidden ? true : !note.hidden)
+      .filter((note) => matchesFilters(note, opts))
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
   }
 
@@ -201,7 +478,7 @@ export class NuggetGraph {
   upsertFactNote(
     key: string,
     value: string,
-    meta?: { hits?: number; lastHitSession?: string },
+    meta?: { hits?: number; lastHitSession?: string; noteMeta?: GraphNoteMetaInput },
   ): MemoryNote {
     const graph = this.load();
     const now = new Date().toISOString();
@@ -211,7 +488,7 @@ export class NuggetGraph {
       note.sourceKey?.toLowerCase() === key.toLowerCase()
     );
 
-    const note = existing ?? {
+    const base = existing ?? {
       id: `fact-${this.nuggetName}-${randomUUID().slice(0, 8)}`,
       nuggetName: this.nuggetName,
       title: key.trim(),
@@ -227,38 +504,86 @@ export class NuggetGraph {
       createdAt: now,
       updatedAt: now,
       lastAccessedAt: now,
+      ...inferMetadata({
+        kind: "fact",
+        title: key.trim(),
+        content: value,
+        tags: [],
+        sourceKey: key.trim(),
+      }),
     };
 
-    note.title = key.trim();
-    note.content = normaliseWhitespace(value);
-    note.hidden = false;
-    note.tags = unique([
-      ...note.tags,
-      this.nuggetName,
-      ...titleToTags(key),
-    ]).map(normalizeTag).filter(Boolean);
-    note.hits = meta?.hits ?? note.hits;
-    note.lastHitSession = meta?.lastHitSession ?? note.lastHitSession;
-    note.updatedAt = now;
+    const metadata = mergeMetadata(
+      {
+        kind: "fact",
+        title: key.trim(),
+        content: value,
+        tags: base.tags,
+        sourceKey: key.trim(),
+      },
+      existing,
+      meta?.noteMeta,
+    );
+
+    const note: MemoryNote = {
+      ...base,
+      title: key.trim(),
+      content: normaliseWhitespace(value),
+      hidden: false,
+      sourceKey: key.trim(),
+      tags: unique([
+        ...base.tags,
+        this.nuggetName,
+        `scope:${metadata.scope}`,
+        `type:${metadata.type}`,
+        ...titleToTags(key),
+      ]).map(normalizeTag).filter(Boolean),
+      hits: meta?.hits ?? base.hits,
+      lastHitSession: meta?.lastHitSession ?? base.lastHitSession,
+      updatedAt: now,
+      ...metadata,
+      vector: { seed: 0, basis: [] },
+    };
     note.vector = this.buildVectorSpec(note);
 
     if (!existing) {
       graph.notes.push(note);
+    } else {
+      Object.assign(existing, note);
     }
 
     this.save(graph);
     return note;
   }
 
-  createNote(title: string, content: string, tags: string[] = []): MemoryNote {
+  createNote(
+    title: string,
+    content: string,
+    tags: string[] = [],
+    meta?: GraphNoteMetaInput,
+  ): MemoryNote {
     const graph = this.load();
     const now = new Date().toISOString();
+    const baseNote = {
+      kind: "note" as const,
+      title: title.trim(),
+      content: normaliseWhitespace(content),
+      tags: unique([...titleToTags(title), ...tags.map(normalizeTag)]).filter(Boolean),
+      sourceKey: undefined,
+    };
+    const metadata = mergeMetadata(baseNote, undefined, meta);
+
     const note: MemoryNote = {
       id: `note-${this.nuggetName}-${randomUUID().slice(0, 8)}`,
       nuggetName: this.nuggetName,
-      title: title.trim(),
-      content: normaliseWhitespace(content),
-      tags: unique([this.nuggetName, ...titleToTags(title), ...tags.map(normalizeTag)]).filter(Boolean),
+      title: baseNote.title,
+      content: baseNote.content,
+      tags: unique([
+        this.nuggetName,
+        ...baseNote.tags,
+        `scope:${metadata.scope}`,
+        `type:${metadata.type}`,
+      ]).filter(Boolean),
       links: [],
       vector: { seed: 0, basis: [] },
       hidden: false,
@@ -268,6 +593,7 @@ export class NuggetGraph {
       createdAt: now,
       updatedAt: now,
       lastAccessedAt: now,
+      ...metadata,
     };
     note.vector = this.buildVectorSpec(note);
     graph.notes.push(note);
@@ -278,7 +604,7 @@ export class NuggetGraph {
   editNote(
     noteId: string,
     newContent: string,
-    updates?: { tags?: string[]; title?: string; hidden?: boolean; rewrittenAt?: string },
+    updates?: { tags?: string[]; title?: string; hidden?: boolean; rewrittenAt?: string; noteMeta?: GraphNoteMetaInput },
   ): MemoryNote | null {
     const graph = this.load();
     const note = graph.notes.find((entry) =>
@@ -291,8 +617,21 @@ export class NuggetGraph {
     if (note.kind === "fact") note.sourceKey = note.title;
     if (updates?.tags) note.tags = unique(updates.tags.map(normalizeTag)).filter(Boolean);
     if (typeof updates?.hidden === "boolean") note.hidden = updates.hidden;
-    note.updatedAt = new Date().toISOString();
     if (updates?.rewrittenAt) note.lastRewrittenAt = updates.rewrittenAt;
+    Object.assign(
+      note,
+      mergeMetadata(
+        note,
+        note,
+        updates?.noteMeta,
+      ),
+    );
+    note.tags = unique([
+      ...note.tags,
+      `scope:${note.scope}`,
+      `type:${note.type}`,
+    ]).map(normalizeTag).filter(Boolean);
+    note.updatedAt = new Date().toISOString();
     note.vector = this.buildVectorSpec(note);
     this.save(graph);
     return note;
@@ -318,7 +657,18 @@ export class NuggetGraph {
     if (typeof updates.archivedAt === "string") note.archivedAt = updates.archivedAt;
     if (typeof updates.kind === "string") note.kind = updates.kind;
     if (typeof updates.sourceKey === "string") note.sourceKey = updates.sourceKey;
+    if (typeof updates.subject === "string") note.subject = updates.subject;
+    if (typeof updates.scope === "string") note.scope = updates.scope;
+    if (typeof updates.type === "string") note.type = updates.type;
+    if (typeof updates.source === "string") note.source = updates.source;
+    if (typeof updates.confidence === "number") note.confidence = clampConfidence(updates.confidence);
+    if (typeof updates.stability === "string") note.stability = updates.stability;
 
+    note.tags = unique([
+      ...note.tags,
+      `scope:${note.scope}`,
+      `type:${note.type}`,
+    ]).map(normalizeTag).filter(Boolean);
     note.updatedAt = new Date().toISOString();
     note.vector = this.buildVectorSpec(note);
     this.save(graph);
@@ -441,11 +791,11 @@ export class NuggetGraph {
     return target;
   }
 
-  searchNotes(query: string, limit = 5): SearchNotesResult[] {
-    const notes = this.listNotes().filter((note) => !note.hidden);
+  searchNotes(query: string, limit = 5, opts?: NoteFilterOptions): SearchNotesResult[] {
+    const notes = this.listNotes(opts).filter((note) => !note.hidden);
     if (notes.length === 0) return [];
 
-    const queryVector = this.vectorFromBasis(this.buildQueryBasis(query));
+    const queryVector = this.vectorFromBasis(this.buildQueryBasis(query, opts));
     const queryRow = stackAndUnitNorm([queryVector])[0];
 
     const scored = notes.map((note) => {
@@ -453,7 +803,11 @@ export class NuggetGraph {
       const noteRow = stackAndUnitNorm([noteVector])[0];
       const vectorScore = (cosineFromRows(queryRow, noteRow) + 1) / 2;
       const textScore = scoreTextMatch(note, query);
-      const score = (vectorScore * 0.45) + (Math.min(textScore, 1.5) / 1.5 * 0.55);
+      const metadataBoost =
+        (note.stability === "durable" ? 0.05 : 0) +
+        (note.scope === "user" || note.scope === "self" ? 0.03 : 0) +
+        (note.confidence * 0.05);
+      const score = (vectorScore * 0.42) + (Math.min(textScore, 1.5) / 1.5 * 0.48) + metadataBoost;
       return { note, score, vectorScore, textScore };
     }).sort((a, b) => b.score - a.score);
 
@@ -464,7 +818,9 @@ export class NuggetGraph {
     }));
   }
 
-  private buildVectorSpec(note: Pick<MemoryNote, "id" | "title" | "content" | "tags" | "links" | "kind">): NoteVectorSpec {
+  private buildVectorSpec(
+    note: Pick<MemoryNote, "id" | "title" | "content" | "tags" | "links" | "kind" | "subject" | "scope" | "type" | "source" | "stability">,
+  ): NoteVectorSpec {
     const basis = this.buildNoteBasis(note);
     return {
       seed: basis.join("|").length,
@@ -472,25 +828,37 @@ export class NuggetGraph {
     };
   }
 
-  private buildNoteBasis(note: Pick<MemoryNote, "id" | "title" | "content" | "tags" | "links" | "kind">): string[] {
+  private buildNoteBasis(
+    note: Pick<MemoryNote, "id" | "title" | "content" | "tags" | "links" | "kind" | "subject" | "scope" | "type" | "source" | "stability">,
+  ): string[] {
     const titleTokens = tokenize(note.title).slice(0, 4).map((token) => `title:${token}`);
     const contentTokens = tokenize(note.content).slice(0, 6).map((token) => `content:${token}`);
     const tagTokens = note.tags.slice(0, 6).map((tag) => `tag:${normalizeTag(tag)}`);
     const linkTokens = note.links.slice(0, 4).map((link) => `link:${link.to}`);
     return unique([
       `kind:${note.kind}`,
+      `subject:${note.subject}`,
+      `scope:${note.scope}`,
+      `type:${note.type}`,
+      `source:${note.source}`,
+      `stability:${note.stability}`,
       `note:${note.id}`,
       ...titleTokens,
       ...contentTokens,
       ...tagTokens,
       ...linkTokens,
-    ]).slice(0, 16);
+    ]).slice(0, 20);
   }
 
-  private buildQueryBasis(query: string): string[] {
+  private buildQueryBasis(query: string, opts?: NoteFilterOptions): string[] {
     const queryTokens = tokenize(query).slice(0, 10);
-    if (queryTokens.length === 0) return [`query:${query.trim().toLowerCase()}`];
-    return unique(queryTokens.map((token) => `query:${token}`));
+    const basis = queryTokens.length === 0
+      ? [`query:${query.trim().toLowerCase()}`]
+      : unique(queryTokens.map((token) => `query:${token}`));
+    if (opts?.subject) basis.push(`subject:${opts.subject}`);
+    if (opts?.scope) basis.push(`scope:${opts.scope}`);
+    if (opts?.type) basis.push(`type:${opts.type}`);
+    return unique(basis);
   }
 
   private vectorFromSpec(spec: NoteVectorSpec): ComplexVector {
@@ -523,7 +891,7 @@ export class NuggetGraph {
   private load(): GraphFile {
     if (!existsSync(this.graphPath)) return defaultGraph();
     try {
-      return JSON.parse(readFileSync(this.graphPath, "utf-8")) as GraphFile;
+      return normalizeGraph(JSON.parse(readFileSync(this.graphPath, "utf-8")) as GraphFile);
     } catch {
       return defaultGraph();
     }
@@ -532,7 +900,7 @@ export class NuggetGraph {
   private save(graph: GraphFile): void {
     mkdirSync(this.graphDir, { recursive: true });
     const tmpPath = `${this.graphPath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(graph, null, 2) + "\n");
+    writeFileSync(tmpPath, JSON.stringify(normalizeGraph(graph), null, 2) + "\n");
     renameSync(tmpPath, this.graphPath);
   }
 
