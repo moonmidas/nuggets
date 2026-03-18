@@ -50,6 +50,18 @@ The proactive system now does three things:
 - `nuggets.ts` - `nuggets`, `createNote`, `addLink`, `editNote`, `searchNotes`
 - `proactive.ts` - `schedule` and `reflectAndCleanMemory`
 
+### Project Skills (`skills/`)
+
+- Skills live in a Nuggets-owned registry at `skills/<id>/skill.json` plus `SKILL.md`.
+- `skill.json` stores metadata like `scope`, `triggers`, `requires`, and backend `adapters`.
+- `SKILL.md` stays Pi-compatible, so Pi can still load the same skill directory directly.
+- Pi receives the skills as real Pi skills via `--skill`.
+- Codex gets the registry catalog plus any active skill instructions in the prompt.
+- The local backend inlines active skill contents because it has no file tools.
+- Plain Pi-style fallback skills in `.pi/skills/` still work for compatibility.
+- Add extra skill files or directories with `AGENT_SKILL_PATHS=/abs/path/one,/another/skill-dir`.
+- Manage sticky skills in chat with `/skills`, `/skill use reviewer`, `/skill remove reviewer`, and `/skill clear`.
+
 ## How Memory Works
 
 ### Fact layer
@@ -110,15 +122,18 @@ npm run dev
 
 `AGENT_BACKEND=pi`
 - Uses the Pi extensions in `.pi/extensions/`
+- Loads registry skills from `skills/`, compatible fallback skills from `.pi/skills/`, and extra paths from `AGENT_SKILL_PATHS`
 - Exposes fact tools, graph tools, scheduling, and memory reflection
 
 `AGENT_BACKEND=codex`
 - Uses `codex exec` / `codex exec resume`
 - Prompts Codex to use Nuggets recall-first behavior and gateway scheduling
+- Exposes the same project skills catalog so Codex can read the relevant `SKILL.md` files on demand
 
 `AGENT_BACKEND=local`
 - Talks directly to an OpenAI-compatible local server
 - Conversational only, no local tool use
+- Inlines project skill contents into the system prompt
 
 ## How It Flows
 
@@ -137,6 +152,7 @@ Gateway -> router -> backend session
   +-> heartbeat
   +-> cron
   +-> maintenance events
+  +-> sticky skill state per conversation
 ```
 
 Normal path:
@@ -182,6 +198,26 @@ src/
 .pi/extensions/
   nuggets.ts
   proactive.ts
+
+skills/
+  nuggets-memory/
+    skill.json
+    SKILL.md
+  reviewer/
+    skill.json
+    SKILL.md
+  planner/
+    skill.json
+    SKILL.md
+  debugger/
+    skill.json
+    SKILL.md
+  researcher/
+    skill.json
+    SKILL.md
+
+.pi/skills/
+  ... compatibility fallback skills ...
 ```
 
 ## Scripts

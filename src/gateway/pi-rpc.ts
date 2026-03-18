@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
 import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
+import { formatActiveSkillsNotice, type GatewaySkill } from "./skills.js";
 
 const log = pino({ name: "pi-rpc" });
 
@@ -36,6 +37,7 @@ export class PiRpc extends EventEmitter implements AgentSession {
     private cwd: string,
     private provider?: string,
     private model?: string,
+    private skills: GatewaySkill[] = [],
   ) {
     super();
     this.resolvedProvider = this.resolveProvider();
@@ -53,9 +55,17 @@ export class PiRpc extends EventEmitter implements AgentSession {
     }
     if (this.resolvedProvider) args.push("--provider", this.resolvedProvider);
     if (this.model) args.push("--model", this.model);
+    for (const skillPath of new Set(
+      this.skills
+        .filter((skill) => skill.adapters.pi?.enabled !== false)
+        .map((skill) => skill.filePath),
+    )) {
+      args.push("--skill", skillPath);
+    }
     args.push("--append-system-prompt", [
       "You are running as a chat bot inside a messaging app such as Telegram, WhatsApp, or Discord.",
       "You have access to the user's local machine.",
+      "Incoming prompts may include a separate `Structured message context JSON` block with attachments and reply metadata; use that JSON as structured context and treat any attachment `path` values as real local files.",
       "Do NOT use local notifications, desktop alerts, or OS-level reminders — the user will never see them.",
       "For reminders and scheduled messages, use the `schedule` tool which delivers messages through the active chat channel.",
       "If the user explicitly asks you to send a local file and the chat platform supports attachments, include one line per file exactly like `[[attachment:/absolute/path/to/file]]`.",
@@ -112,7 +122,12 @@ export class PiRpc extends EventEmitter implements AgentSession {
     if (!this.alive) throw new Error("Pi process not running");
 
     const id = this.nextId++;
-    const req: Record<string, unknown> = { id, type: "prompt", message };
+    const activeSkillsNotice = formatActiveSkillsNotice(options.skills ?? []);
+    const req: Record<string, unknown> = {
+      id,
+      type: "prompt",
+      message: activeSkillsNotice ? `${activeSkillsNotice}\n\n${message}` : message,
+    };
     if (options.images?.length) req.images = options.images;
     const idleTimeout = options.idleTimeout ?? 43_200_000; // 12 hours of silence = timeout (not total time)
 

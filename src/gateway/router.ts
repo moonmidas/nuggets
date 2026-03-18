@@ -2,9 +2,10 @@ import pino from "pino";
 import { AgentPool } from "./agent-pool.js";
 import { EventQueue, type ProactiveEvent } from "./event-queue.js";
 import { HeartbeatManager } from "./heartbeat.js";
+import { formatIncomingMessageForAgent, type IncomingMessage } from "./incoming-message.js";
 import { parseOutboundMessage, type SendFn } from "./messages.js";
-import type { IncomingMessage } from "./progress.js";
 import { shouldWaitForUser } from "./progress.js";
+import { resolveSkillsForEvent, resolveSkillsForMessage } from "./skills.js";
 
 const log = pino({ name: "router" });
 
@@ -53,10 +54,23 @@ async function handleMessage(
   try {
     await progress?.thinking();
 
+    const skillResolution = resolveSkillsForMessage(
+      pool.getSkills(),
+      pool.getSessionDir(jid),
+      message.text,
+    );
+    if (skillResolution.command.handled) {
+      await progress?.packaging();
+      await send(jid, parseOutboundMessage(skillResolution.command.response || "Skill command handled."));
+      await progress?.complete();
+      return;
+    }
+
     const rpc = pool.getOrCreate(jid);
     pool.markBusy(jid);
 
-    const result = await rpc.promptAndWait(message.text, {
+    const result = await rpc.promptAndWait(formatIncomingMessageForAgent(message), {
+      skills: skillResolution.activeSkills,
       onEvent: (event) => progress?.observe(event),
     });
     let response = result.text.trim();
@@ -112,8 +126,12 @@ async function handleProactiveEvent(
   try {
     const rpc = pool.getOrCreate(event.jid);
     pool.markBusy(event.jid);
+    const activeSkills = resolveSkillsForEvent(
+      pool.getSkills(),
+      pool.getSessionDir(event.jid),
+    );
 
-    const result = await rpc.promptAndWait(event.prompt);
+    const result = await rpc.promptAndWait(event.prompt, { skills: activeSkills });
     let response = result.text.trim();
 
     // Heartbeats and maintenance runs are silent unless they have something real to surface.

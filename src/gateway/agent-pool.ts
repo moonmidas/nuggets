@@ -5,6 +5,7 @@ import {
   AGENT_BACKEND,
   AGENT_PROVIDER,
   AGENT_MODEL,
+  AGENT_SKILL_PATHS,
   CODEX_FULL_AUTO,
   CODEX_LOCAL_PROVIDER,
   CODEX_USE_OSS,
@@ -21,6 +22,7 @@ import type { AgentSession } from "./agent-session.js";
 import { CodexRpc } from "./codex-rpc.js";
 import { LocalModelRpc } from "./local-model-rpc.js";
 import { PiRpc } from "./pi-rpc.js";
+import { loadGatewaySkills, type GatewaySkill } from "./skills.js";
 
 const log = pino({ name: "agent-pool" });
 
@@ -33,6 +35,7 @@ interface SessionEntry {
 
 export class AgentPool {
   private sessions = new Map<string, SessionEntry>();
+  private loadedSkills: GatewaySkill[] | null = null;
 
   getOrCreate(jid: string): AgentSession {
     let session = this.sessions.get(jid);
@@ -115,7 +118,19 @@ export class AgentPool {
     return this.sessions.size;
   }
 
+  getSkills(): GatewaySkill[] {
+    return this.getLoadedSkills();
+  }
+
+  getSessionDir(jid: string): string {
+    const sessionDir = resolve(SESSIONS_DIR, jidHash(jid));
+    mkdirSync(sessionDir, { recursive: true });
+    return sessionDir;
+  }
+
   private createSession(sessionDir: string): AgentSession {
+    const skills = this.getLoadedSkills();
+
     switch (AGENT_BACKEND) {
       case "codex":
         return new CodexRpc(sessionDir, PROJECT_ROOT, {
@@ -123,6 +138,7 @@ export class AgentPool {
           useOss: CODEX_USE_OSS,
           localProvider: CODEX_LOCAL_PROVIDER || undefined,
           fullAuto: CODEX_FULL_AUTO,
+          skills,
         });
       case "local":
         return new LocalModelRpc(sessionDir, {
@@ -130,6 +146,7 @@ export class AgentPool {
           model: AGENT_MODEL,
           baseUrl: LOCAL_MODEL_BASE_URL,
           apiKey: LOCAL_MODEL_API_KEY,
+          skills,
         });
       case "pi":
       default:
@@ -138,8 +155,28 @@ export class AgentPool {
           PROJECT_ROOT,
           AGENT_PROVIDER,
           AGENT_MODEL || undefined,
+          skills,
         );
     }
+  }
+
+  private getLoadedSkills(): GatewaySkill[] {
+    if (this.loadedSkills) {
+      return this.loadedSkills;
+    }
+
+    const result = loadGatewaySkills({
+      cwd: PROJECT_ROOT,
+      skillPaths: AGENT_SKILL_PATHS,
+    });
+
+    for (const warning of result.warnings) {
+      log.warn({ warning }, "Skill discovery warning");
+    }
+
+    this.loadedSkills = result.skills;
+    log.info({ count: result.skills.length }, "Gateway skills loaded");
+    return this.loadedSkills;
   }
 
   private evictOldestIdle(): void {

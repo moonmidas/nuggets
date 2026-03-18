@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import pino from "pino";
 import type { AgentSession, PromptOptions, PromptResult, RpcEvent } from "./agent-session.js";
+import { formatInlineSkillsForPrompt, type GatewaySkill } from "./skills.js";
 
 const log = pino({ name: "local-model-rpc" });
 const SESSION_FILE = "local-model-session.json";
@@ -19,6 +20,7 @@ interface LocalModelRpcOptions {
   model: string;
   baseUrl: string;
   apiKey?: string;
+  skills?: GatewaySkill[];
 }
 
 export class LocalModelRpc implements AgentSession {
@@ -58,7 +60,10 @@ export class LocalModelRpc implements AgentSession {
       throw new Error("LOCAL_MODEL_MODEL is required for the local backend");
     }
 
-    const systemPrompt = buildLocalModelSystemPrompt(this.options.provider);
+    const systemPrompt = buildLocalModelSystemPrompt(
+      this.options.provider,
+      options.skills ?? [],
+    );
     const nextHistory: ChatMessage[] = [
       ...this.history,
       { role: "user", content: message },
@@ -140,16 +145,18 @@ export class LocalModelRpc implements AgentSession {
   }
 }
 
-function buildLocalModelSystemPrompt(provider: string): string {
+function buildLocalModelSystemPrompt(provider: string, skills: GatewaySkill[]): string {
   const providerName = provider || "local model";
   return [
     `You are Nuggets running through ${providerName}.`,
     "You are chatting with the user through a messaging app like Telegram, WhatsApp, or Discord.",
     "Reply naturally and concisely, like a human texting.",
+    "Incoming prompts may include a separate `Structured message context JSON` block with attachments and reply metadata; use that JSON as structured context instead of mixing it into the raw message text.",
     "You do not have shell, file, or scheduling tools in this mode.",
     "If the user asks you to remember something for later, explain that this backend is conversational-only.",
     "If there is truly nothing to say in response to a heartbeat prompt, answer with exactly: NOTHING",
-  ].join(" ");
+    formatInlineSkillsForPrompt(skills, "Active project skills for this request:", "local"),
+  ].join("\n");
 }
 
 function extractAssistantText(payload: {
