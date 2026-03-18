@@ -2,6 +2,7 @@ import { Bot, type Context } from "grammy";
 import pino from "pino";
 import { isAllowedTelegramChat } from "./config.js";
 import { parseTelegramConversationId, telegramConversationId } from "./conversation-id.js";
+import { ProgressController, type ProgressTransport } from "./progress.js";
 import {
   buildUnsupportedAttachmentNotice,
   splitMessage,
@@ -11,6 +12,8 @@ import type { IncomingMessage } from "./incoming-message.js";
 
 const log = pino({ name: "telegram" });
 const TG_MAX_LENGTH = 4000;
+const TYPING_INTERVAL_MS = 4000;
+const ACK_REACTION = "👀";
 
 export type TelegramMessageHandler = (message: IncomingMessage) => Promise<void>;
 
@@ -32,6 +35,7 @@ export function connectTelegram(
   bot.on("message:text", async (ctx: Context) => {
     const chatId = String(ctx.chat!.id);
     const text = ctx.message!.text!;
+    const messageId = Number(ctx.message!.message_id || 0);
     const from = ctx.from;
 
     log.info(
@@ -45,7 +49,20 @@ export function connectTelegram(
       return;
     }
 
-    await onMessage({ conversationId: telegramConversationId(chatId), text });
+    const progress = createTelegramProgress(bot, chatId, messageId);
+
+    try {
+      await progress.start();
+      await onMessage({
+        conversationId: telegramConversationId(chatId),
+        text,
+        progress,
+      });
+    } catch (err) {
+      await progress.fail("Hit a problem.");
+      await progress.dispose();
+      throw err;
+    }
   });
 
   bot.catch((err) => {
@@ -81,4 +98,43 @@ export function connectTelegram(
   }
 
   return { bot, sendMessage, stop };
+}
+
+function createTelegramProgress(
+  bot: Bot,
+  chatId: string,
+  sourceMessageId: number,
+): ProgressController {
+  let typingTimer: ReturnType<typeof setInterval> | null = null;
+
+  const typingPulse = async () => {
+    await bot.api.sendChatAction(Number(chatId), "typing");
+  };
+
+  const transport: ProgressTransport = {
+    addReaction: async (emoji: string) => {
+      if (!sourceMessageId || emoji !== ACK_REACTION) return;
+      await bot.api.setMessageReaction(Number(chatId), sourceMessageId, [
+        { type: "emoji", emoji },
+      ]);
+    },
+    removeReaction: async (emoji: string) => {
+      if (!sourceMessageId || emoji !== ACK_REACTION) return;
+      await bot.api.setMessageReaction(Number(chatId), sourceMessageId, []);
+    },
+    beginTyping: async () => {
+      if (typingTimer) return;
+      await typingPulse();
+      typingTimer = setInterval(() => {
+        void typingPulse().catch(() => {});
+      }, TYPING_INTERVAL_MS);
+    },
+    endTyping: async () => {
+      if (!typingTimer) return;
+      clearInterval(typingTimer);
+      typingTimer = null;
+    },
+  };
+
+  return new ProgressController(transport);
 }
